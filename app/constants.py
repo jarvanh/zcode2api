@@ -379,9 +379,23 @@ RISK_CONTROL_MARKERS = (
 # 判别只看响应体：正常响应都是 JSON/SSE，拦截页则是 HTML 错误页。
 EDGE_PAGE_MARKERS = ("errors.aliyun.com",)
 EDGE_PAGE_HTML_HINTS = ("<!doctype", "<html")
-# ── 边缘封禁（IP 级，与账号级 3012 区分）─────────────────────────────────────
-# 405 + HTML/「address blocked」= 出口 IP 被边缘整体封禁：换账号无用，必须
-# 全进程暂停 plan 渠道（app/gate.py）。裸 405 / JSON 3012 才归账号风控。
+
+# 3012 的另一形态：上游**明确停用账号**（2026-11-27/28 生产 80 次实测）：
+#   {"code":3012,"msg":"Your account has been suspended for misusing the Start Plan,
+#    such as proxying it to non-ZCode clients. Please contact support ..."}
+# 与「unusual activity」瞬时频控不同，它是账号级处罚结论——冷却/换号/换设备都不会
+# 让它自愈，继续累计 4 次 strikes 只会让同一请求在每个号上都再撞一次。命中即直接
+# 禁用，last_error 写明上游原话，后台不再误导为「风控冷却、确认后手动启用」。
+ACCOUNT_SUSPENDED_MARKERS = (
+    "account has been suspended",
+)
+
+# ── 边缘封禁（IP 级，与账号级 3012 区分）──────────────────────────────────────
+# 2026-11 magpie zcode 插件实证：同一出口 IP 同时使用 3 个 ZCode 账号即被
+# 405 封地址（2 个不封）；Start Plan ~18 请求/分钟、最多 10 在飞 → 3008 连发
+# → 3–7 分钟后 405 封 IP 1–2 小时。该页面不带 code 3012，文案指向「地址被封」
+# 而非账号风控。处置：全进程暂停 zcode-plan 写入一段窗口（app/gate.py），
+# 而不是只冷却单账号——换账号解决不了 IP 被封，只会把全池送进同一封禁窗口。
 EDGE_BLOCK_MARKERS = (
     "address was blocked",
     "network's address",

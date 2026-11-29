@@ -601,6 +601,16 @@ def _is_risk_control(status_code: int, text: str) -> bool:
     return any(m.lower() in low for m in constants.RISK_CONTROL_MARKERS)
 
 
+def _is_account_suspended(text: str) -> bool:
+    """3012 是否为上游**明确停用账号**的结论（非 unusual activity 瞬时频控）。
+
+    见 constants.ACCOUNT_SUSPENDED_MARKERS：这类处罚不会随冷却自愈，必须与
+    指数退避那一档区分开，否则后台会把「已被停用」展示成「风控冷却中」。
+    """
+    low = text.lower()
+    return any(m in low for m in constants.ACCOUNT_SUSPENDED_MARKERS)
+
+
 def _is_concurrency_hit(text: str) -> bool:
     """429 body 是否为「并发争用」（区别于账号级频控，等待策略不同）。
 
@@ -3660,17 +3670,31 @@ async def _try_account(req_id, account, body, incoming_headers, plan_channel,
                                         status=status_code, ms=(time.time() - attempt_t0) * 1000,
                                         error=f"风控 {signal}")
                     account.record_result(False, f"风控 {signal}（HTTP {status_code}）")
-                    penalty_note = _apply_risk_strike(
-                        account, signal, req_id,
-                        model=str(body.get("model") or ""),
-                        channel="plan" if "/zcode-plan/" in url else "apikey",
-                    )
-                    # 2026-10-25 防放大器（两账号确认制，fork 保留）：首个命中只记名；
-                    # 窗口内第 2 个不同账号也命中才确认波次。确认后本请求不再换号
-                    # （下轮入口拦截），API Key 回退除外（api.z.ai 通道与被拦的 plan
-                    # 通道无关）。惩罚落地（lane 级或旧整号曲线含 RISK_AUTO_ROTATE）
-                    # 已由 _apply_risk_strike 统一处理。
-                    wave_confirmed = _risk_wave_confirm(account.provider, account.id)
+                    if _is_account_suspended(text):
+                        # 上游原话即处罚结论：直接禁用，不走 4 次退避。也不换发设备
+                        # 指纹——停用落在账号本身，换设备既不能恢复也不该尝试规避。
+                        account.status = Status.DISABLED
+                        account.cooling_until = None
+                        account.last_error = (
+                            f"上游已停用账号 HTTP {status_code}（3012：判定滥用 Start Plan，"
+                            f"如代理给非 ZCode 客户端）；冷却/换号无法恢复，需上游申诉解封"
+                        )
+                        penalty_note = "上游停用账号，已禁用"
+                        wave_confirmed = False
+                        store.update_account(account)
+                    else:
+                        # 惩罚落地（lane 级或旧整号曲线含 RISK_AUTO_ROTATE）
+                        # 由 _apply_risk_strike 统一处理。
+                        penalty_note = _apply_risk_strike(
+                            account, signal, req_id,
+                            model=str(body.get("model") or ""),
+                            channel="plan" if "/zcode-plan/" in url else "apikey",
+                        )
+                        # 2026-10-25 防放大器（两账号确认制，fork 保留）：首个命中只记名；
+                        # 窗口内第 2 个不同账号也命中才确认波次。确认后本请求不再换号
+                        # （下轮入口拦截），API Key 回退除外（api.z.ai 通道与被拦的 plan
+                        # 通道无关）。
+                        wave_confirmed = _risk_wave_confirm(account.provider, account.id)
                     if _jump_to_fallback():
                         logs.warn(
                             req_id,

@@ -409,6 +409,9 @@ function renderStats(s){
   const now=Date.now()/1000;
   let totalRem=0,pendingRem=0;
   allAccounts.forEach(a=>{
+    // 禁用号（上游停用/风控封禁/手动停用）的额度一个 token 都调不出来：billing
+    // 照样回报剩余，计入「总额度」会把一池死号显示成数亿可用（2026-11-29 实测）
+    if(a.status==='disabled')return;
     Object.values(a.quota||{}).forEach(w=>{
       const exp=Number(w.expires_at)||0;
       if(exp>0&&exp<=now)return; // 过期窗口是历史快照，不能算作可用额度
@@ -586,7 +589,9 @@ function quotaCell(a){
     const exp=Number(w.expires_at)||0;
     const expired=exp>0&&exp<=now;
     const color=expired?'var(--ink-mute)':(rem<=0?'var(--ink-mute)':(pct<15?'var(--amber)':'var(--mint)'));
-    return `<div class="quota-row${expired?' is-expired':''}">
+    // 过期窗口或账号禁用：保留展示（便于追溯「额度去哪了」），但置灰并标「已过期」，
+    // 不再暗示仍可用（2.7.64：trial 号过期快照曾被读成 2.68 亿可用余额）
+    return `<div class="quota-row${(expired||a.status==='disabled')?' is-expired':''}">
       <span class="quota-row-name" title="${esc(k)}">${esc(shortModel(k))}</span>
       <span class="quota-row-track"><span class="quota-row-fill" style="width:${pct}%;background:${color}"></span></span>
       <span class="quota-row-val"><span>${fmtNum(rem)} / ${fmtNum(tot)}</span>${exp?`<span class="quota-row-exp${expired?' is-expired':''}" title="${expired?'本窗口额度已于 '+fmtDate(exp)+' 到期，剩余数字为过期快照':'本窗口额度到期时间'}">${expired?'已过期 · '+fmtDate(exp):'至 '+fmtDate(exp)}</span>`:''}</span>
@@ -628,6 +633,7 @@ function quotaCell(a){
       ?'<span class="quota-empty" title="上游 billing/current 返回空套餐列表：可能套餐未开通，或新账号试用额度未列入 billing（不影响路由使用，以实际请求结果为准）">无套餐数据 · billing 为空</span>'
       :'<span class="quota-empty">额度未获取，点右上角刷新</span>';
   }
+  if(a.status==='disabled')rows.unshift('<span class="quota-empty" title="账号已禁用：上游 billing 仍回报剩余额度，但对话通道不可用，不计入总额度">账号禁用 · 额度不可用</span>');
   return '<div class="quota-rows">'+rows.join('')+'</div>';
 }
 function shortModel(n){return String(n).replace(/^GLM[- ]?/i,'GLM-')||n;}

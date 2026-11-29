@@ -597,7 +597,7 @@ ZAI_EXCHANGE_ORIGIN = os.getenv("ZCODE_EXCHANGE_ORIGIN", constants.ZAI_API_ORIGI
 
 USER_AGENT = os.getenv("UPSTREAM_USER_AGENT", constants.USER_AGENT)
 UPSTREAM_READ_TIMEOUT = _int("ZCODE_UPSTREAM_READ_TIMEOUT", 600)
-APP_VERSION = "2.9.72"  # fork：并入上游 2.7.80–2.7.83（billing 出口网络故障自动换绑 / egress_preference 根修 / gateway 空响应与断流防线 / ZCode 4.0.0 正文对齐 finishingWork+memoryNotes / claim 并发缺省 10）
+APP_VERSION = "2.9.73"  # fork：并入上游 2.7.84（3012 suspended 首次即禁用、不走退避不换指纹；后台禁用号额度置灰并剔出「总额度」）
 
 
 # system 提示词真源新鲜度（2026-10-31 WAF 文本校验波次防复发，app/freshness.py）：
