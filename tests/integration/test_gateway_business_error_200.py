@@ -9,6 +9,8 @@ Plan 通道对额度/风控类拒绝会回 **HTTP 200** + `{"code":1005|3012,"ms
   ① 200 + 1005 → 按额度耗尽处置（换号，不算成功、不清风控计数）
   ② 200 + 3012 → 按风控处置（计 strike / 冷却，绝不清零）
   ③ 200 + 合法 message → 仍按成功透传（新判定不得误杀正常响应）
+  ④ 200 + {"code":0,"msg":"","logid":…} 空信封 → 版本拒绝，回 400 且不扣号
+     （magpie 0.1.74 / plugins#1639；旧实现按 502 重试并冷却账号）
 """
 
 from __future__ import annotations
@@ -112,19 +114,20 @@ class TestBusinessErrorOn200:
         assert acc.use_count == 1
         assert acc.recent_results[-1]["ok"] is True
 
-    async def test_empty_code_zero_on_200_treated_as_502_not_empty_200_stream(
-        self, gateway_client, fresh_app, stub_captcha, clean_mock, monkeypatch
+    async def test_empty_code_zero_on_200_is_version_refused_400(
+        self, gateway_client, fresh_app, stub_captcha, clean_mock
     ):
-        """200 + {"code":0,"msg":""}（非 Anthropic 形状）不得当 200 空流放行。"""
-        from app import settings
-        from tests.conftest import seed_account
+        """200 + {"code":0,"msg":""} 空信封 = 版本拒绝：回 400，不重试、不冷却账号。
 
-        monkeypatch.setattr(settings, "RETRY_5XX_WAIT", 0)
-        monkeypatch.setattr(settings, "RETRY_5XX_TIMES", 1)
+        magpie 0.1.74（plugins#1639）语义：上游拒服务当前客户端版本时回空信封；
+        换号/重试都不会变，账号本身没病，不能按 502 冷却（旧实现正是如此）。
+        """
+        from app import constants
+        from tests.conftest import seed_account
 
         client, _ = gateway_client
         stub_captcha.needs_captcha = False
-        bad = seed_account(fresh_app, _JWT_QUOTA, name="empty-code-zero")
+        acc = seed_account(fresh_app, _JWT_QUOTA, name="version-refused")
         clean_mock.state.sequences[_JWT_QUOTA[:16]] = ["empty_code_zero_200"] * 2
 
         res = await client.post("/v1/chat/completions", json={
@@ -133,7 +136,14 @@ class TestBusinessErrorOn200:
             "messages": [{"role": "user", "content": "hi"}],
         })
 
-        assert res.status_code == 503
-        assert bad.use_count == 0
-        assert bad.recent_results[-1]["ok"] is False
-        assert "502" in bad.recent_results[-1]["detail"]
+        assert res.status_code == 400
+        err = res.json()["error"]
+        assert err["type"] == "invalid_request_error"
+        assert constants.CLIENT_APP_VERSION in err["message"]
+        # 只打一次上游：版本问题不换号、不重试
+        assert len(_plan_calls(clean_mock)) == 1
+        # 账号未被扣罚：不冷却、不计失败、不计成功
+        assert acc.status == "active"
+        assert acc.cooling_until is None
+        assert acc.use_count == 0
+        assert acc.recent_results == []

@@ -3530,6 +3530,7 @@ async def _try_account(req_id, account, body, incoming_headers, plan_channel,
 
             status_code = resp.status_code
             text: str | None = None
+            version_refused = False
 
             # 200 承载业务错误：Plan 通道对额度/风控类拒绝直接回 HTTP 200 +
             # {"code":1005|3012,"msg":...}（2026-10-30 实测，content-type application/json）。
@@ -3560,14 +3561,27 @@ async def _try_account(req_id, account, body, incoming_headers, plan_channel,
                     # 2026-11-28 线上实证：zcode-plan 返回 HTTP 200 + application/json +
                     # {"code":0,"msg":"","logid":"..."}（无 type/content，非 Anthropic message）。
                     # 若当正常响应放行，流式端点会跳过非 data: 行并立即发出 [DONE]，表现为
-                    # 「200 空流断流」且误记 account.record_result(True)。按 502 上游异常处置。
+                    # 「200 空流断流」且误记 account.record_result(True)。
+                    # magpie 0.1.74（plugins#1639）：这种空信封是上游拒绝当前客户端版本，
+                    # 换号/重试无用，回 400 并把「版本过旧」讲清楚；只有其他非 Anthropic
+                    # 形状才按 502 上游异常处置。
                     text = decoded
-                    status_code = 502
-                    logs.warn(
-                        req_id,
-                        f"账号 {account.name} HTTP {resp.status_code} 返回非 Anthropic 响应体"
-                        f"（按 502 处置）：{' '.join(text.split())[:160]}",
-                    )
+                    if business_error.refused_envelope(data, size=len(raw)):
+                        version_refused = True
+                        status_code = 400
+                        logs.warn(
+                            req_id,
+                            f"账号 {account.name} HTTP {resp.status_code} 返回版本拒绝空信封"
+                            f"（asked={constants.CLIENT_APP_VERSION}，按 400 处置，不重试不冷却）："
+                            f"{' '.join(text.split())[:160]}",
+                        )
+                    else:
+                        status_code = 502
+                        logs.warn(
+                            req_id,
+                            f"账号 {account.name} HTTP {resp.status_code} 返回非 Anthropic 响应体"
+                            f"（按 502 处置）：{' '.join(text.split())[:160]}",
+                        )
                 else:
                     resp = _buffered_response(resp, raw)
                 diaglog.record_failure(req_id, account_name=account.name, mode=account.mode,
@@ -3584,6 +3598,31 @@ async def _try_account(req_id, account, body, incoming_headers, plan_channel,
                         # 同上：aread 异常时也要保证响应体/客户端释放
                         await cm.__aexit__(None, None, None)
                         await client.aclose()
+
+                if version_refused:
+                    # 版本拒绝（magpie 0.1.74）：上游拒服务当前伪装客户端版本。换号/重试
+                    # 都不会变，账号本身没病——不记失败、不冷却、不换号，直接把「版本过旧」
+                    # 作为 400 讲给客户端（Anthropic 错误形状）。
+                    message = (
+                        f"ZCode 以空信封（{{\"code\":0,\"msg\":\"\"}}）代替回答，拒绝了本次请求："
+                        f"当前伪装客户端版本 {constants.CLIENT_APP_VERSION} 已不再被上游服务。"
+                        "请升级 zcode2api 对齐官方最新客户端版本后重试——这是版本问题，"
+                        "换号/重试无用，账号未扣罚。"
+                    )
+                    reqlog.mark_attempt(req_id, account.name, account.mode,
+                                        channel=_lane_for(force_fallback, plan_channel, url, channel=channel),
+                                        status=400, ms=(time.time() - attempt_t0) * 1000,
+                                        error="版本拒绝（空信封），不扣号")
+                    logs.warn(
+                        req_id,
+                        f"账号 {account.name} 命中版本拒绝空信封（asked={constants.CLIENT_APP_VERSION}），"
+                        f"回 400 且不换号不冷却；上游body={' '.join(text.split())[:160]!r}",
+                    )
+                    reqlog.finish_error(req_id, "上游版本拒绝（空信封）", status=400, kind="version")
+                    return JSONResponse(
+                        {"error": {"message": message, "type": "invalid_request_error"}},
+                        status_code=400,
+                    )
 
                 # 验证码挑战：三形态任一命中即清池重试（不改账号状态）。zcode-plan
                 # 渠道上即使这一趟没带码也要探测——若上游仍要求验证码，下一趟补码重试。
