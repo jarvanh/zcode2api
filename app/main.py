@@ -97,13 +97,32 @@ def _validate_security_defaults() -> None:
 
 
 def _backfill_fingerprints() -> list:
-    """启动时给无指纹或非桌面 SKU（旧版宿主机克隆）的存量账号换发生成档案。
+    """启动时给无指纹、非桌面 SKU（旧版宿主机克隆）或 locale↔出口地区发散的
+    存量账号换发生成档案。
 
+    发散检查（2.7.86 review F2）：listeners 供给期入池的账号语言时区全域随机
+    （listener URL 无地区元数据），供给切 TP 后 ja-JP 档案配 us-west 出口 =
+    结构性矛盾。反向映射 locale → region_tag 与 egress_region_hint 比对，
+    不一致即换发（清 installed_at 重跑安装序——新档案的日活键才有效）。
     换机后清 installed_at，由 lifespan 补跑按账号安装序（新 device_mid 需要
     自己的 app_launch / app_daily_active）。返回被替换的账号列表。
     """
-    from .fingerprint import DeviceProfile, is_generated_sku, profile_for
+    import uuid as _uuid
+
+    from .fingerprint import (
+        _REGION_LOCALES,
+        DeviceProfile,
+        egress_region_hint,
+        is_generated_sku,
+    )
     from .store import store
+
+    def _locale_region(profile: DeviceProfile) -> str | None:
+        """语言/时区 → region_tag 反查（未收录组合返回 None 不触发换发）。"""
+        for region, candidates in _REGION_LOCALES.items():
+            if (profile.language, profile.timezone) in candidates:
+                return region
+        return None
 
     replaced = []
     for account in store.list_accounts():
@@ -118,14 +137,22 @@ def _backfill_fingerprints() -> list:
                     language=fp["language"], timezone=fp["timezone"], screen=fp["screen"],
                     device_mid=fp["device_mid"],
                 )
+                _uuid.UUID(fp["device_mid"])  # 非法 MID 一并换发（review F6）
             except (KeyError, TypeError, ValueError):
                 needs = True
             else:
                 needs = not is_generated_sku(profile)
+                if not needs:
+                    # locale↔出口发散：仅当档案地区可判定且出口地区可判定时比对
+                    fp_region = _locale_region(profile)
+                    eg_region = egress_region_hint(account)
+                    if fp_region and eg_region and fp_region != eg_region:
+                        needs = True
         if needs:
             account.fingerprint = None
             account.installed_at = None
-            profile_for(account)
+            # 不先 profile_for——否则指纹已分配，_assign_fingerprint 的
+            # avoid 形状互异与出口地区对齐路径被跳过（2.7.86 review）
             store._assign_fingerprint(account)
             store.update_account(account)
             replaced.append(account)
@@ -145,6 +172,26 @@ def _backfill_install_ids() -> int:
             store.update_account(account)
             backfilled += 1
     return backfilled
+
+
+def _schedule_pending_installs() -> int:
+    """启动时给 installed_at 为空的存量账号补跑按账号安装序（2.7.87 生产缺口根修）。
+
+    安装序只在入池/换发/回填时调度一次，出口瞬态故障（tarnumber02 01:17
+    ConnectError、pennyumber86 20:41 同型实锤）打挂后没有任何自动重试路径——
+    账号长期处于「未激活设备」形态（billing 流量有、app_launch/日活无，官方
+    一号一机不可能）。启动统一补调度：run_install_sequence_for_account 幂等
+    （installed_at 非空零上游请求直接跳过），已安装号零成本；失败号自然重试，
+    再失败下轮启动继续兜。返回补调度账号数（留痕用）。
+    """
+    from .routes.admin_api import _schedule_install
+    from .store import store
+
+    pending = [a for a in store.list_accounts()
+               if not getattr(a, "installed_at", None)]
+    for account in pending:
+        _schedule_install(account)
+    return len(pending)
 
 
 # 启动安装序的后台任务引用：事件循环对 task 只持弱引用（asyncio 官方文档），
@@ -223,7 +270,15 @@ async def lifespan(app: FastAPI):
     except Exception as err:  # noqa: BLE001
         logs.err("lifespan", f"安装身份回填失败（跳过，服务继续）: {type(err).__name__}: {err}")
     try:
-        plan_guard.warm()  # 冷却表回读前移到启动
+        pending = _schedule_pending_installs()
+        if pending:
+            logs.ok("install", f"未安装存量账号补跑安装序 ×{pending}"
+                               f"（安装失败自动重试兜底，幂等跳过已安装号）")
+    except Exception as err:  # noqa: BLE001
+        logs.err("lifespan", f"未安装补跑调度失败（跳过，服务继续）: "
+                             f"{type(err).__name__}: {err}")
+    try:
+        plan_guard.warm()  # 冷却表回读+过期行清理前移到启动，调度路径不承担磁盘 I/O
     except Exception as err:  # noqa: BLE001
         logs.err("lifespan", f"plan_guard 预热失败（跳过，服务继续）: {type(err).__name__}: {err}")
     # env 钉死告警（2.7.68 review P3）：admin_key 首启写库后 env 轮换静默失效

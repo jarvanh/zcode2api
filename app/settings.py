@@ -597,7 +597,7 @@ ZAI_EXCHANGE_ORIGIN = os.getenv("ZCODE_EXCHANGE_ORIGIN", constants.ZAI_API_ORIGI
 
 USER_AGENT = os.getenv("UPSTREAM_USER_AGENT", constants.USER_AGENT)
 UPSTREAM_READ_TIMEOUT = _int("ZCODE_UPSTREAM_READ_TIMEOUT", 600)
-APP_VERSION = "2.9.74"  # fork：移植 magpie 0.1.74 版本拒绝识别——空 {"code":0,"msg":"","logid":…} 判 400 不重试不冷却账号
+APP_VERSION = "2.9.75"  # fork：并入上游 2.7.85–2.7.90（指纹真实性根修/安装序自动补跑+瞬态重试/tier 巡检走消费面端点）
 
 
 # system 提示词真源新鲜度（2026-10-31 WAF 文本校验波次防复发，app/freshness.py）：

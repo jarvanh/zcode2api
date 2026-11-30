@@ -513,14 +513,16 @@ class Store:
                     a.last_error = None
                     self._persist_account(a)
                     return a
-            self._assign_fingerprint(account)  # 入池即分配独立设备指纹
-            account.install_id = str(uuid.uuid4())  # 安装身份：稳定安装令牌
+            # 出口先于指纹：locale-egress 对齐（2.7.85 P2）依赖 egress_region_hint
+            # 读 account.egress——先分配指纹会拿到 None，新号退回全域随机
             if egress.tetherpool_enabled_for(account):
                 # TP 供给：网关 URL 确定性构造（同步、无 HTTP；TP 绑定由
                 # egress_pool 后台引导/网关首请求粘性建立）
                 account.egress = egress.tetherpool_gateway_url(account)
             else:
                 self._assign_egress(account)  # 入池即分配专属出口（每账号一个 IP）
+            self._assign_fingerprint(account)  # 入池即分配独立设备指纹（带出口地区约束）
+            account.install_id = str(uuid.uuid4())  # 安装身份：稳定安装令牌
             self._accounts[provider].append(account)
             self._persist_account(account)
         return account
@@ -597,11 +599,26 @@ class Store:
         if changed:
             logs.ok("store", f"per-account 出口补分配（listeners 供给）{len(changed)} 个账号")
 
-    @staticmethod
-    def _assign_fingerprint(account: Account) -> None:
-        """给账号分配客户端指纹并固化为 dict（随 asdict 落库，取用时还原）。"""
-        from .fingerprint import profile_for
+    def _assign_fingerprint(self, account: Account, avoid_shapes: bool = True) -> None:
+        """给账号分配客户端指纹并固化为 dict（随 asdict 落库，取用时还原）。
 
+        avoid_shapes=True（默认）：从其他账号已占用的「设备形状」里排除，
+        一号一机不只 MID 互异，平台/内核/分辨率/语言时区也尽量互异。
+        """
+        from .fingerprint import (
+            egress_region_hint,
+            profile_for,
+            random_profile,
+            used_shapes,
+        )
+
+        if getattr(account, "fingerprint", None) is None and avoid_shapes:
+            used = used_shapes(exclude_id=account.id)
+            if used:
+                account.fingerprint = random_profile(
+                    egress_region=egress_region_hint(account),
+                    avoid=used,
+                )
         profile = profile_for(account)
         account.fingerprint = {
             "platform": profile.platform, "arch": profile.arch,
