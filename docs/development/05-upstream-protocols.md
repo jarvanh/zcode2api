@@ -82,8 +82,7 @@ Body：标准 Anthropic Messages（`model/max_tokens/stream/system/messages`）�
 
 LLM 请求头实况（g6n 构造器，与控制面 TV 头集的差异）：**无 X-Device-Mid**（LLM 请求从不带）；UA 附 anthropic SDK 后缀；附语言/时区/Os-Category；另带 attribution 追踪头六件（`x-request-id` / `x-zcode-session-type: main` / `x-zcode-trace-id` / `x-query-id` / `x-zcode-query-source: main_turn` / `x-session-id`，逐请求全新 UUID；会话亲和 enforce 档下 `x-session-id` 同会话稳定，见 v2.9.1）。思考预算契约（v2.9.0）：GLM-5.3 家族 OpenAI 入站注入 `thinking` + `output_config`，`max_tokens += 预算` 再按模型上限截顶。
 
-**Body 形状（网关统一变换，`app/body_transform.py`）**：system 严格三块（cliPrefix / stableSections / dynamic，3.17.2 逐字节，见 `zcode_system.json`）；首条 user 轮前插 `<system-reminder>Today's date is …</system-reminder>`；末条消息最后一块打 `cache_control: ephemeral`；`metadata.user_id` = `{"device_id": mid, "account_uuid": "", "session_id": sid}`。**ToolSearch 别名**：客户端的 Claude Code 会带 ToolSearch 工具（defer_loading 延迟加载），上游见到**原名**会把其余工具全部藏起——网关改名 `ToolSearchTool`、剥 `defer_loading`、丢 `DeferredToolPlaceholder`，响应侧在流式透传中还原回原名（Magpie searchless/searchNamed 同款，api.z.ai 同症全通道生效）。
-
+**Body 形状（网关统一变换，`app/body_transform.py`）**：system 严格三块（cliPrefix / stableSections / dynamic，正文锁 `PROMPT_ALIGNED_VERSION`=4.1.2，见 `zcode_system.json`；2026-12-03 实证 4.1.2 分段文本与 4.0.0 逐字一致）；首条 user 轮前插 `<system-reminder>Today's date is …</system-reminder>`；末条消息最后一块打 `cache_control: ephemeral`；`metadata.user_id` = `{"device_id": mid, "account_uuid": "", "session_id": sid}`。**ToolSearch 别名**：客户端的 Claude Code 会带 ToolSearch 工具（defer_loading 延迟加载），上游见到**原名**会把其余工具全部藏起——网关改名 `ToolSearchTool`、剥 `defer_loading`、丢 `DeferredToolPlaceholder`，响应侧在流式透传中还原回原名（Magpie searchless/searchNamed 同款，api.z.ai 同症全通道生效）。
 **attribution 生命周期（会话/轮内稳定，非每请求全新）**：`x-session-id` 与 metadata blob 的 `session_id` 同值，会话内稳定（hub 用「会话首轮文本」派生）；`x-query-id` 由「会话 + 用户轮计数」确定性派生（`conversation_query_id`），一次提问带出的全部请求（含工具循环）同值——工具循环里 N 个请求 N 个 query-id 是可被上游统计的行为指纹。
 
 API Key 通道差异：`x-api-key: {apiKey}.{secret?}` 替代 Bearer，无验证码头。
@@ -129,29 +128,16 @@ POST billing/claim     → 头: Bearer JWT + 验证码头 + X-Device-Mid + X-ZCo
 前置: identity.appVersion ≥ 活动要求的最低客户端版本（否则 ineligible）
 ```
 
-版本口径（单一真相源 `app/constants.py`）：`CLIENT_APP_VERSION="4.0.0"`（预览清单 channel=3
-已发 4.0.0（2026-11-22T11:43:52Z）、稳定清单 channel=1 与本机 server runtime 仍 3.19.1
-（2026-11-23 实测），取最高版；取 4.0.0 官方 Linux AppImage 解包 `resources/glm/zcode.cjs`
-对拍，五段与 3.19.1/3.19.0/3.18.2 **正文完全同文**、Desktop 段仍 `meta_user`+`dynamic`，
-仅版本号差异；前值 3.19.1 为 2026-11-22（本机 runtime 对拍同文）、3.19.0 为 2026-11-20
-（官方 AppImage 对拍同文）、3.18.2 为 2026-11-16、3.18.1 为 2026-11-11、3.18.0 为 2026-11-12、
-3.17.2 为 2026-11-09、3.17.1 为 2026-10-31。
-3.18.0 的关键变更：**Desktop 段（# ZCode Desktop Context）随官方移出 system 块2**，
-改由环境公告/meta_user 下发，块2 只剩身份+Harness（由 zcode_system.json _meta 记录）。
-
-版本探测（`app/version_tracker.py`）取三个源的最高版：桌面稳定清单 channel=1、
-预览清单 channel=3（`ZCODE_MANIFEST_CHANNELS`，默认 `1,3`）与本机 server/CLI
-运行时 current.json。只看稳定清单会把「官方最新」永远钉在旧版（2026-11-11：
-channel=1 → 3.17.2，channel=3 → 3.18.1，本机运行时 3.18.0），面板因此误报
-「已是最新版」。能否真的顶版仍由 `PROMPT_ALIGNED_VERSION` 正文锁把关。
-
-**升版流程**：先用 `scripts/verify_prompt_text.py <官方构建 zcode.cjs>` 对拍正文
-（0 = 同文）→ 抬 `PROMPT_ALIGNED_VERSION` → 实弹一次 `/v1/messages` 确认 200。
-网关启动时比对本机 current.json 并在落伍时告警（app/main.py `_warn_version_drift`）。
-订正 2026-10-31：同一号分别用 3.16.3 / 3.17.1 打 preview 结果一致（都无 data），
-且用 3.16.3 带 plan_id 能领取成功——版本门槛**不是**本次「领不到」的根因）；
-无账号路径的 `CLIENT_PLATFORM="darwin-arm64"`（asar `TH()` = `process.platform-process.arch`）。
-有账号时 `X-Platform` / preview `platform` 跟该号 DeviceProfile 走（成套桌面 SKU，一号一台），禁止再盖成全局 darwin-arm64。
+版本口径（单一真相源 `app/constants.py`，2026-12-03 双链拆分后口径）：messages 链锁
+`PROMPT_ALIGNED_VERSION`（现 4.1.2，随 `zcode_system.json` 正文走，`set_active_version`
+钳制——头新于正文即 405/3012）；**领取链走 `BILLING_APP_VERSION`**（历史钉值 3.18.2 起步，
+上游按版本分流活动投放，<3.18.2 marketing/touch 零投放——WEEKEND BUILD wk-1120 二分实锤），
+由 version_tracker 自动跟随官方最新 stable 并以实弹 preview 探针验收（上游拒绝自动回滚），
+`ZCODE_BILLING_APP_VERSION` env 钉值即 kill-switch。活动投放按最低客户端版本门槛
+（见上「前置」行）——仅跟随中断（探针回滚/钉值/官方新版高于探针基线未过窗）才会
+ineligible，正常情况无需手动改任何常量（2026-10-02 旧口径「升版先改 CLIENT 常量」已随
+双链拆分作废，照改不生效）。
+无账号路径的 `CLIENT_PLATFORM="darwin-arm64"`（asar `TH()` = `process.platform-arch`）。有账号时 `X-Platform` / preview `platform` 跟该号 DeviceProfile 走（成套桌面 SKU，一号一台），禁止再盖成全局 darwin-arm64。
 `USER_AGENT` / `X-ZCode-App-Version` / configs 查询串全部引用版本常量。
 
 ## 6. 免费额度以外的两条通道（认知备查）

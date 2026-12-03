@@ -85,7 +85,10 @@ OAUTH_USERINFO_URL = "https://chat.z.ai/api/oauth/userinfo"
 # 块结构未变（Desktop 段仍 meta_user+dynamic）→ 仅版本号抬升（2026-11-22）。
 # 4.0.0：官方 Linux AppImage（预览清单 channel=3）对拍五段全同文，块结构未变
 # （Desktop 段仍 meta_user+dynamic）→ 仅版本号抬升（2026-11-23）。
-PROMPT_ALIGNED_VERSION = "4.0.0"
+# 4.1.2（2026-12-03）：官方 manifest + 本机 ZCode.app 4.1.2 双证，全部分段文本
+# 经本机引擎 zcode.cjs 逐字提取比对 = 与 4.0.0 完全一致，zcode_system.json 零改动
+# 直接抬版。
+PROMPT_ALIGNED_VERSION = "4.1.2"
 DEFAULT_CLIENT_APP_VERSION = PROMPT_ALIGNED_VERSION
 CLIENT_APP_VERSION = DEFAULT_CLIENT_APP_VERSION
 CLIENT_PLATFORM = "darwin-arm64"  # asar TH() = process.platform-arch，服务端固定伪装
@@ -117,7 +120,7 @@ MARKETING_TOUCH_URL = f"{ZCODE_ORIGIN}{MARKETING_TOUCH_PATH}"
 # DEFAULT_BILLING_APP_VERSION 是测试夹具与 init 恢复的基线锚点。
 # fork 口径：messages 已对拍到 4.0.0（PROMPT_ALIGNED_VERSION），billing 同步
 # 钉 4.0.0；运行时仍由 version_tracker 独立跟随官方 manifest（无正文锁）。
-DEFAULT_BILLING_APP_VERSION = "4.0.0"
+DEFAULT_BILLING_APP_VERSION = "4.1.2"
 BILLING_APP_VERSION = os.getenv("ZCODE_BILLING_APP_VERSION", "").strip().lstrip("vV").strip() or DEFAULT_BILLING_APP_VERSION
 BILLING_TITLE = "Z Code@electron"        # bundle：sourceTitle 缺省即 electron（CLI surface 才覆盖 cli）
 BILLING_RELEASE_CHANNEL = "production"   # bundle DF()：恒 production（ZCODE_ENV=test 才 test）；
