@@ -129,8 +129,8 @@
 let entries = [];      // 实时层：内存环形日志
 let hist = null;       // 历史层：/monitoring/history 聚合结果
 let tab = 'live';
-const state = { range: 'today', status: 'all', q: '', keep: 500, accounts: [] };
-let pollTimer = null;
+const state = { range: 'today', status: 'all', q: '', keep: 500 };
+let pollTimer = null, _loading = false, _lastTotal = -1;
 
 // 7 / 30 天走磁盘历史聚合；其余走内存实时日志
 const HIST_DAYS = { '7d': 7, '30d': 30, 'all': 0 };
@@ -229,10 +229,13 @@ function renderStats(list){
 
   $('s-calls').textContent=total;
   const st=state.stats;
-  const persistTag=st&&st.persist?` · <span title="持久化 ${esc(st.dir||st.file||'')} · 启动恢复 ${st.restored||0} 条">💾 已持久化${st.restored?`（恢复 ${st.restored}）`:''}</span>`:'';
-  $('s-calls-sub').textContent=`进行中 ${inflight} · 探测 ${probes} · 内存保留 ${state.keep} 条${persistTag}`;
-  $('s-rate').textContent=total?(ok/(ok+fail||1)*100).toFixed(1)+'%':'—';
-  $('s-rate-sub').textContent=`成功 ${ok} · 失败 ${fail}`;
+  const persistTag=st&&st.persist
+    ? ` · <span title="持久化 ${esc(st.file)} · 启动恢复 ${esc(st.restored||0)} 条">💾 已持久化${st.restored?`（恢复 ${esc(st.restored)}）`:''}</span>`
+    : ' · 重启清零';
+  $('s-calls-sub').innerHTML=`进行中 ${esc(inflight)} · 内存保留 ${esc(state.keep)} 条${persistTag}`;
+  const done=ok+fail;
+  $('s-rate').textContent=done?(ok/done*100).toFixed(1)+'%':'—';
+  $('s-rate-sub').textContent=`成功 ${ok}`;
   $('s-fail').textContent=fail;
   $('s-fail-sub').textContent=topErr?`最多：${topErr[0]} × ${topErr[1]}`:(fail?'点击「失败」筛选查看':'');
   $('s-tok').textContent=(tin||tout)?fmtTok(tin+tout):'—';
@@ -253,11 +256,13 @@ function renderStats(list){
   const buckets=new Array(30).fill(0);
   for(const e of list){
     const m=Math.floor(e.ts/60);
-    const idx=30-(now-m);
+    const idx=29-(now-m);
     if(idx>=0&&idx<30)buckets[idx]++;
   }
   $('s-calls-spark').innerHTML=spark(buckets,'var(--amber)');
   $('live-count').textContent=total;
+  staggerCards();
+  if(total!==_lastTotal){_lastTotal=total;popStatNumbers();}
 }
 
 function statusCell(e){
@@ -335,7 +340,7 @@ function toggleDetail(id){
 
 function tickbarHtml(items){
   if(!items.length)return '<span class="tickbar-empty">—</span>';
-  return `<span class="tickbar">${items.map(e=>`<i class="${e.ok===true?'ok':e.ok===false?'bad':''}" title="${esc(fmtTs(e.ts))} ${e.ok===true?'成功':e.ok===false?esc(e.error||'失败'):'进行中'}"></i>`).join('')}</span>`;
+  return `<span class="tickbar">${items.map(e=>`<i class="${e.ok===true?'ok':e.ok===false?'bad':''}" title="${esc(fmtTs(e.ts))} ${esc(e.ok===true?'成功':e.ok===false?(e.error||'失败'):'进行中')}"></i>`).join('')}</span>`;
 }
 
 const AGG_FIELD={account:'account',model:'model',channel:'channel',client:'client_ip'};
@@ -581,22 +586,15 @@ function onSearch(v){state.q=v;render();}
 function onStatus(v){state.status=v;render();}
 
 async function load(){
-  if(isTotal()){
-    hist=await api('GET','/monitoring/total');
-  }else if(isHist()){
-    hist=await api('GET',`/monitoring/history?days=${HIST_DAYS[state.range]}`);
-  }else{
+  if(_loading)return;
+  _loading=true;
+  try{
     const res=await api('GET','/monitoring');
     entries=res.entries||[];
     state.keep=res.keep||500;
     if(res.stats)state.stats=res.stats;
-    health=res.health||null;
-    // 额度节奏与告警历史按天聚合，5s 刷新足够；与 entries 同拍取，不另开定时器
-    const w=await api('GET','/monitoring/watch').catch(()=>({}));
-    ops=w.forecast||w.alerts?{forecast:w.forecast,alerts:w.alerts}:null;
-    if(w.accounts)state.accounts=w.accounts;
-  }
-  render();
+    render();
+  }finally{_loading=false;}
 }
 
 // ── 验证码路线卡片 ────────────────────────────────────────────────────────────

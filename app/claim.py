@@ -21,7 +21,7 @@ import time
 import httpx
 
 from . import constants, egress, freshness, logs, settings
-from .captcha import CaptchaSolveError, captcha_manager
+from .captcha import CaptchaSolveError, captcha_manager, is_solver_infra_failure
 from .models import Account, Status
 
 
@@ -174,13 +174,15 @@ def extract_plans_from_marketing_deliveries(deliveries: list) -> list[dict]:
     plans: list[dict] = []
     seen_ids: set[str] = set()
 
-    def _scan(obj: object) -> None:
+    def _scan(obj: object, campaign_id: str) -> None:
         if isinstance(obj, dict):
             # 1. 优先提取挂在 args 里的完整 zcode_plan
             zp = obj.get("zcode_plan") or obj.get("zcodePlan")
             if isinstance(zp, dict):
                 parsed = parse_plan(zp)
                 if parsed:
+                    if campaign_id:
+                        parsed["campaign_id"] = campaign_id
                     pid = parsed["plan_id"]
                     existing = next((p for p in plans if p["plan_id"] == pid), None)
                     if existing is not None:
@@ -194,39 +196,67 @@ def extract_plans_from_marketing_deliveries(deliveries: list) -> list[dict]:
                 args = action.get("args") or {}
                 pid = str(args.get("plan_id") or args.get("planId") or "").strip()
                 if pid and pid not in seen_ids:
-                    plans.append({
+                    entry = {
                         "plan_id": pid,
                         "name": pid,
                         "description": "活动投放套餐",
                         "priority": 100,
                         "grants": [],
-                    })
+                    }
+                    if campaign_id:
+                        entry["campaign_id"] = campaign_id
+                    plans.append(entry)
                     seen_ids.add(pid)
             for v in obj.values():
-                _scan(v)
+                _scan(v, campaign_id)
         elif isinstance(obj, list):
             for item in obj:
-                _scan(item)
+                _scan(item, campaign_id)
 
     for delivery in deliveries or []:
-        _scan(delivery)
+        cid = ""
+        if isinstance(delivery, dict):
+            cid = str(delivery.get("campaign_id") or delivery.get("campaignId") or "").strip()
+        _scan(delivery, cid)
 
     return plans
 
 
-async def fetch_marketing_touch_plans(account: Account) -> list[dict]:
-    """拉取 marketing/touch 接口下发的活动套餐（2026-11 官方实证）。
+def _marketing_touch_headers(account: Account) -> dict:
+    """marketing/touch 族请求头：X-Client-Language 取 App 界面语言。
 
-    失败时仅记录并返回空列表，不阻断主流程。
-    """
+    官方 createMarketingTouchService 对这条端点逐请求显式覆写该头（zod enum
+    校验的 App 语言集），其余 billing 族端点才是系统语言——hub 的 profile.language
+    是按系统语言出的值，en-GB/de-DE/en-SG 这类档案直接带到 touch 上就是官方不会
+    发的形态（constants.marketing_locale 注释，2026-12-05）。"""
     from .quota import _auth_headers
 
+    headers = _auth_headers(account)
+    headers["X-Client-Language"] = constants.marketing_locale(headers.get("X-Client-Language"))
+    return headers
+
+
+async def fetch_marketing_touch_plans(
+    account: Account,
+    *,
+    raise_on_egress: bool = False,
+) -> list[dict]:
+    """拉取 marketing/touch 接口下发的活动套餐（2026-11 官方实证）。
+
+    默认失败时仅记录并返回空列表；若 raise_on_egress=True 且失败为出口网络
+    故障（ClaimError.egress_failure=True），则向上抛出供上层触发出口换绑重探。
+    """
     try:
         body = await _billing_request(
             account, "GET", settings.ZCODE_MARKETING_TOUCH_URL,
-            headers=_auth_headers(account),
+            headers=_marketing_touch_headers(account),
             params={"seq": "0"},
         )
+    except ClaimError as err:
+        if raise_on_egress and err.egress_failure:
+            raise
+        logs.info("claim", f"账号 {account.name} marketing/touch 查询跳过（{err}）")
+        return []
     except Exception as err:
         logs.info("claim", f"账号 {account.name} marketing/touch 查询跳过（{err}）")
         return []
@@ -236,6 +266,30 @@ async def fetch_marketing_touch_plans(account: Account) -> list[dict]:
         return []
     deliveries = (body.get("data") or {}).get("deliveries") or []
     return extract_plans_from_marketing_deliveries(deliveries)
+
+
+async def report_marketing_touch_action(
+    account: Account,
+    campaign_id: str,
+    action_type: str = "confirm",
+) -> bool:
+    """Best-effort 回传 marketing/touch 确认动作（ZCode 4.1.2 实证）。"""
+    cid = (campaign_id or "").strip()
+    if not cid:
+        return False
+
+    try:
+        body = await _billing_request(
+            account,
+            "POST",
+            settings.ZCODE_MARKETING_TOUCH_ACTION_URL,
+            headers=_marketing_touch_headers(account),
+            json={"campaign_id": cid, "action_type": action_type},
+        )
+        return _business_code(body) == 0
+    except Exception as err:  # noqa: BLE001 - best-effort 不阻断已成功的领取
+        logs.info("claim", f"账号 {account.name} marketing/touch/action 回传跳过（{err}）")
+        return False
 
 
 async def _billing_request(account: Account, method: str, path: str, **kwargs) -> dict:
@@ -347,7 +401,8 @@ async def report_activation_events(account: Account) -> str | None:
     for element in constants.ACTIVATION_ELEMENTS:
         try:
             await post_activation_event(profile, user_id, element,
-                                        proxy=egress.account_proxy(account))
+                                        proxy=egress.account_proxy(account),
+                                        jwt_token=account.jwt_token)
         except (httpx.HTTPError, RuntimeError) as err:
             return _activation_err_text(element, err)
     return None
@@ -856,6 +911,9 @@ async def _auto_claim_all_plans_locked(account: Account, *,
                              "ok": True, **result})
             logs.ok("claim", f"账号 {account.name} 自动领取成功: "
                              f"{result.get('plan_name') or plan['plan_id']}")
+            campaign_id = str(plan.get("campaign_id") or "").strip()
+            if campaign_id:
+                await report_marketing_touch_action(account, campaign_id, "confirm")
         except ClaimError as err:
             if err.code == 1003:
                 # 「已经领取过」= 幂等成功：上游投放会重复列出同一 plan，
@@ -930,13 +988,19 @@ async def preview_plans(account: Account, *, allow_disabled: bool = False) -> li
     plans = [parsed for parsed in (parse_plan(p) for p in raw_plans) if parsed]
 
     # 合并 marketing/touch 活动投放通道（官方客户端实证：活动套餐由此下发）
+    # 若 /billing/preview 为空且 marketing/touch 遇到出口网络故障，必须向上抛
+    # ClaimError(egress_failure=True)，否则会被吞成 [] 而漏触发换绑重试（2026-12-04 根修）。
     try:
-        marketing_plans = await fetch_marketing_touch_plans(account)
+        marketing_plans = await fetch_marketing_touch_plans(
+            account, raise_on_egress=not plans,
+        )
         seen_ids = {p["plan_id"] for p in plans}
         for mp in marketing_plans:
             if mp["plan_id"] not in seen_ids:
                 plans.append(mp)
                 seen_ids.add(mp["plan_id"])
+    except ClaimError:
+        raise
     except Exception as err:
         logs.warn("claim", f"账号 {account.name} marketing/touch 套餐合并异常: {err}")
 
@@ -1191,8 +1255,10 @@ def _is_egress_reputation_failure(err: Exception) -> bool:
             text = str(err).lower()
             return any(m.lower() in text for m in constants.RISK_CONTROL_MARKERS)
         return False
-    # captcha_manager.get_verify_param 抛的求解失败：出口不通/节点被阿里云拒
-    return isinstance(err, CaptchaSolveError)
+    # captcha_manager.get_verify_param 抛的求解失败：出口不通/节点被阿里云拒。
+    # 求解机基础设施级失败（忙 / 拒绝 / 失联）除外——与 IP 无关，换绑 + ban
+    # 只会在求解机故障期间把全池健康节点 ban 光（2026-12-05）。
+    return isinstance(err, CaptchaSolveError) and not is_solver_infra_failure(err)
 
 
 async def _rebalance_for_claim(account: Account, reason: str, *,
@@ -1343,8 +1409,12 @@ class ClaimRoundManager:
         self._wake = asyncio.Event()
         # 1005 退避记忆：落库持久化（上游 2026-11-22 review P2）
         self._claim_holds: dict[str, dict[str, int]] = self._load_holds()
-        self._holds_persisted: dict[str, dict[str, int]] = {}
-        # 账号 → 上次被预算跳过的 monotonic 时刻（轮转公平排序键）
+        # 已落库影子（增量写盘）：启动必须与 _claim_holds 同源初始化，否则重启后
+        # 已过期/被清空的 holds 条目不会触发清空写盘，meta 键永久滞留。
+        self._holds_persisted: dict[str, dict[str, int]] = {
+            aid: dict(pl) for aid, pl in self._claim_holds.items()
+        }
+        # 账号 → 上次被预算跳过的 monotonic 时刻（轮转公平排序键，2026-11-22）
         self._starved_at: dict[str, float] = {}
         # 无可服务账号的告警只在状态变化时发（持续故障期不逐轮刷屏）
         self._empty_warned = False
@@ -1421,10 +1491,11 @@ class ClaimRoundManager:
         now_ms = time.time() * 1000
         # 错峰标记按轮重置：每轮首个账号不等，只错峰后续相邻账号
         self._round_visited = False
-        # 退避表先清过期项（next_at 已过的恢复本轮重试）
+        # 退避表先清过期项（next_at 已过的恢复本轮重试），并剔除已空账号项以便增量清盘
         holds = {
-            aid: {pid: at for pid, at in pl.items() if at > now_ms}
+            aid: valid
             for aid, pl in self._claim_holds.items()
+            if (valid := {pid: at for pid, at in pl.items() if at > now_ms})
         }
         self._claim_holds = holds
         # 轮级 wall-clock 预算（2.7.68）：单号最坏 ≈90 分钟（求解长尾 × 换绑链），
@@ -1442,7 +1513,7 @@ class ClaimRoundManager:
         # 服务（含执行失败）即清除标记 = 「饿一次补一次」，饥饿不跨轮累积。
         # 迭代二 F1 实证：原先 sort(key=_starved_at.get(a.id, 0.0)) 升序把
         # 饿号（monotonic 恒正）排到未饿号（0.0）之后，方向恰反 = 修复无效。
-        accounts.sort(key=lambda a: (a.id not in self._starved_at,))
+        accounts.sort(key=lambda a: (a.id not in self._starved_at, self._starved_at.get(a.id, 0.0)))
 
         async def _claim_one(acc: Account, acc_holds: dict[str, int]) -> bool:
             """单账号领取段：预算内执行 + 退避表更新 + 入账刷新。返回是否入账。"""
@@ -1526,23 +1597,20 @@ class ClaimRoundManager:
                 if await _claim_one(acc, holds.get(acc.id, {})):
                     claimed += 1
 
-        await asyncio.gather(*[_worker(acc) for acc in accounts], return_exceptions=True)
-        if skipped_by_budget:
-            logs.info("claim",
-                      f"本轮 {skipped_by_budget} 个账号因轮级预算耗尽未执行"
-                      f"（下拍续领·下轮队首优先）")
-        if claimed:
-            monitor.request_refresh(f"自动领取轮新入账 {claimed} 个账号")
-            logs.ok("claim", f"自动领取轮完成: {claimed} 个账号有新套餐入账")
-        # 退避表增量落库（2026-11-22 review P2；迭代二 F5 补取消路径）：
-        # 重启不再失忆，等待期套餐不因发版/SIGKILL 重启白烧求解+claim 流量。
-        # finally 收口——优雅重启落在 19 点窗口内时 gather 被 cancel，此前
-        # 本轮已更新的 1005 next_at 全部不落库 = 修复初衷恰好失效。
         try:
+            await asyncio.gather(*[_worker(acc) for acc in accounts], return_exceptions=True)
+            if skipped_by_budget:
+                logs.info("claim",
+                          f"本轮 {skipped_by_budget} 个账号因轮级预算耗尽未执行"
+                          f"（下拍续领·下轮队首优先）")
+            if claimed:
+                monitor.request_refresh(f"自动领取轮新入账 {claimed} 个账号")
+                logs.ok("claim", f"自动领取轮完成: {claimed} 个账号有新套餐入账")
+        finally:
+            # 退避表增量落库（2026-11-22 review P2；2026-12-05 收口）：
+            # 包在 try/finally 中保证优雅停机 cancel gather() 时，本轮已更新的
+            # 1005 next_at 退避记忆仍能持久化到 store。
             self._persist_holds(holds)
-        except asyncio.CancelledError:
-            self._persist_holds(holds)
-            raise
 
     async def _wait_stop_or_wake(self, timeout: float) -> bool:
         """等待「停服 / 提前唤醒 / 到点」，返回是否因唤醒返回（停服/超时 False）。"""
@@ -1630,21 +1698,95 @@ class ClaimRoundManager:
         return (24 - frac + min(hours)) * 3600  # 今天窗口已过 → 明天第一个窗口
 
     @classmethod
-    def _next_wait(cls, interval: int, hours: list[int], now: float | None = None) -> float:
+    def _next_wait(cls, interval: int, hours: list[int], now: float | None = None,
+                   burst_interval: int | None = None,
+                   burst_window: int | None = None,
+                   burst_hours: list[int] | None = None) -> float:
         """下一次唤醒秒数。
 
-        interval<=0：关闭态 30s 回看设置（随时可启用）；
-        无窗口：interval 节拍；有窗口：窗口内 interval 节拍，窗口外最迟 30min
-        回看一次设置、并在窗口开始时准时醒来（19:00 放量即领，不空转一天）。
+        interval<=0：关闭态 30s 回看设置（随时可启用）。
+        有窗口：窗口外最迟 30min 回看一次设置、并在窗口开始时准时醒来（19:00
+        放量即领，不空转一天）；窗口内 interval 节拍，连续窗口小时对齐到下一个整点。
+        无窗口（全天）：interval 节拍，仅在加密小时前对齐整点。
+        burst_* 缺省取 settings（放量窗口加密复查，见 settings.CLAIM_BURST_INTERVAL
+        注释）；显式传 burst_interval=0 关闭。
         """
         if interval <= 0:
             return 30.0
-        if not hours:
-            return float(interval)
         now = now if now is not None else time.time()
-        if cls._in_window(hours, now):
-            return float(interval)
-        return max(30.0, min(1800.0, cls._seconds_until_window(hours, now)))
+        if hours and not cls._in_window(hours, now):
+            return max(30.0, min(1800.0, cls._seconds_until_window(hours, now)))
+        frac = cls._beijing_hour_frac(now)
+        hour_now = int(frac)
+        sec_in_hour = (frac - hour_now) * 3600.0
+        active = cls._burst_hours(hours, burst_interval, burst_window, burst_hours)
+        wait = float(interval)
+        # 整点对齐（2026-12-05）：连续窗口小时的下一轮落在下一个整点，而不是
+        # 「本轮结束后再等 interval」——后者按轮时长逐小时漂移（11-27 实测一轮 39
+        # 分钟，20 点轮要晚到 :39），限量活动整点放量即领就谈不上。全天模式只在
+        # 加密小时前对齐（未开加密时保持原节拍不变）。
+        if interval <= 3600 and ((hour_now + 1) % 24) in (hours if hours else active):
+            wait = min(wait, 3600.0 - sec_in_hour)
+        if hour_now in active:
+            burst = cls._next_burst_wait(sec_in_hour, burst_interval, burst_window)
+            if burst is not None:
+                wait = min(wait, burst)
+        return max(1.0, wait)  # 贴近整点/网格点时防 0 等待自旋
+
+    # ── 放量窗口加密复查（2026-12-05）────────────────────────────────────────
+    # 领取轮每小时整点只跑一遍：整点未放量（11-27 实证 19:00:06–19:03:03 全池
+    # 「无投放」，19:10 起才见投放）或瞬态失败都要等下一小时；而 WEEKEND BUILD
+    # 这类活动 19:00 开领、先到先得（官方 X：while supplies last），等不起。
+    # 开启后在加密小时整点后的窗口期内，按网格加跑复查轮——复用整轮逻辑
+    # （激活上报有每日去重门，不放大；1005 退避/预算/公平序全部照旧）。
+
+    @staticmethod
+    def _burst_params(burst_interval: int | None, burst_window: int | None) -> tuple[int, int]:
+        """(加密间隔, 加密窗口) 秒；间隔 0 = 关闭。None 取 settings（运行期可调）。
+
+        归一：间隔下限 60s（防误配成高频自旋——官方 touch 1 秒内连发第 5 次即
+        429）；窗口夹在 [间隔, 3600]（一个小时内）。
+        """
+        interval = settings.CLAIM_BURST_INTERVAL if burst_interval is None else burst_interval
+        window = settings.CLAIM_BURST_WINDOW if burst_window is None else burst_window
+        if interval <= 0:
+            return 0, 0
+        interval = max(60, int(interval))
+        return interval, max(interval, min(int(window), 3600))
+
+    @classmethod
+    def _burst_hours(cls, hours: list[int], burst_interval: int | None = None,
+                      burst_window: int | None = None,
+                      burst_hours: list[int] | None = None) -> set[int]:
+        """加密复查生效的小时集合（北京时间）；加密关闭 = 空集。
+
+        显式配置（ZCODE_CLAIM_BURST_HOURS）> 窗口小时 > 全天模式缺省 19 点。
+        窗口模式下落在窗口外的小时不生效（_should_run 先挡）。
+        """
+        if not cls._burst_params(burst_interval, burst_window)[0]:
+            return set()
+        if not burst_hours:
+            from .store import _parse_hours
+            burst_hours = _parse_hours(settings.CLAIM_BURST_HOURS)
+        if burst_hours:
+            return set(burst_hours)
+        return set(hours) if hours else {settings.CLAIM_BURST_DEFAULT_HOUR}
+
+    @classmethod
+    def _next_burst_wait(cls, sec_in_hour: float, burst_interval: int | None = None,
+                         burst_window: int | None = None) -> float | None:
+        """本小时内下一个加密复查网格点距现在的秒数；已出加密窗口返回 None。
+
+        网格锚定整点：interval=300 → :05/:10/…，与本轮何时结束无关（轮拖长
+        自然跳过错过的网格点，不会补跑）。
+        """
+        b_interval, b_window = cls._burst_params(burst_interval, burst_window)
+        if not b_interval or sec_in_hour >= b_window:
+            return None
+        # 网格点后 0.5s 内视为「已在该网格点上」排下一格：整点轮瞬间返回（无可领
+        # 账号）时 nxt-sec 会因浮点误差落在 1e-10 量级 → 被下限抬成 1 秒后再空跑一轮。
+        nxt = (int((sec_in_hour + 0.5) // b_interval) + 1) * b_interval
+        return nxt - sec_in_hour if nxt <= b_window else None
 
     def start(self) -> None:
         if self._task is None:

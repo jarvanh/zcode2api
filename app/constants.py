@@ -113,6 +113,36 @@ ELECTRON_MANIFEST_URL = f"{ZCODE_ORIGIN}{ELECTRON_MANIFEST_PATH}?platform=darwin
 # action.type="claim_zcode_plan" 及 args.zcode_plan。
 MARKETING_TOUCH_PATH = "/api/v1/marketing/touch"
 MARKETING_TOUCH_URL = f"{ZCODE_ORIGIN}{MARKETING_TOUCH_PATH}"
+# 2026-12-04 ZCode 4.1.2 createMarketingTouchService 逆向实证：弹窗/横幅领取后确认回调
+MARKETING_TOUCH_ACTION_PATH = "/api/v1/marketing/touch/action"
+MARKETING_TOUCH_ACTION_URL = f"{ZCODE_ORIGIN}{MARKETING_TOUCH_ACTION_PATH}"
+# marketing/touch 族的 X-Client-Language（2026-12-05 ZCode 4.1.2 app.asar 逆向实证）：
+# createMarketingTouchService.context() 每请求**显式覆写**该头为 App 界面语言
+# （zod enum 校验）；其余 billing 族端点走 NodeApiClient 缺省 = 系统语言
+# （Intl.DateTimeFormat().resolvedOptions().locale——英区机器发 en-GB 是真实
+# 形态，故 fingerprint._LOCALES 的 en-GB/de-DE/en-SG 在那些端点合法，勿删）。
+# hub 全端点同发 profile.language，只有 touch 族在这里按 App 语言对齐。
+MARKETING_APP_LOCALES = frozenset({
+    "zh-CN", "en-US", "ja-JP", "ko-KR", "es-ES", "pt-BR", "ru-RU", "id-ID", "hi-IN", "tr-TR",
+})
+# 系统语言 → App 界面语言（bundle resolveLocaleFromLanguageTag 逐字对齐）：按主
+# 语言子标签映射；pt 仅 pt / pt-BR 落 pt-BR，pt-xx 其余落 en-US；未收录主语言一律 en-US。
+_MARKETING_LOCALE_BY_PRIMARY = {
+    "zh": "zh-CN", "ja": "ja-JP", "ko": "ko-KR", "es": "es-ES",
+    "ru": "ru-RU", "id": "id-ID", "in": "id-ID", "hi": "hi-IN", "tr": "tr-TR",
+}
+
+
+def marketing_locale(client_language: str | None) -> str:
+    """billing 族 `X-Client-Language`（= 账号档案系统语言）→ marketing/touch 应发的
+    App 界面语言。返回值恒属 MARKETING_APP_LOCALES。"""
+    tag = str(client_language or "").strip().lower().replace("_", "-")
+    parts = [p for p in tag.split("-") if p]
+    primary = parts[0] if parts else ""
+    if primary == "pt":
+        region = next((p for p in parts[1:] if len(p) == 2 and p.isalpha()), None)
+        return "pt-BR" if region in (None, "br") else "en-US"
+    return _MARKETING_LOCALE_BY_PRIMARY.get(primary, "en-US")
 
 # ── billing 族版本 / 激活上报（zcode-switch v1.5.4 实证，2026-09-06 移植）─────
 # billing 族（preview/claim/balance/current/usage/configs/event）用官方桌面端
@@ -254,7 +284,6 @@ USER_AGENT = f"ZCode/{CLIENT_APP_VERSION}"
 # Start Plan messages 的 UA 后缀（官方 anthropic SDK 形状，billing 族不带）：
 # Magpie packages/zcode/index.mjs startHeaders UA = "ZCode/{ver} ai-sdk/anthropic/3.0.81"
 ANTHROPIC_SDK_UA = "ai-sdk/anthropic/3.0.81"
-X_ZCODE_APP_VERSION = CLIENT_APP_VERSION
 X_ZCODE_AGENT = "glm"
 
 
@@ -279,8 +308,8 @@ def client_app_version() -> str:
 
     2026-11-29 review P2：此前三个 builder 各读不同快照——identity 读
     CLIENT_APP_VERSION、agent 回退通道读 X_ZCODE_APP_VERSION 别名、quota
-    读 BILLING_APP_VERSION。X_ZCODE_APP_VERSION 是模块级别名，任何绕过
-    set_active_version 的直接重赋值都会让它与 UA 漂移；统一走本函数。
+    读 BILLING_APP_VERSION。统一走本函数；X_ZCODE_APP_VERSION write-only
+    别名已随 2.7.93 删除（无生产读者）。
     """
     return CLIENT_APP_VERSION
 
@@ -288,6 +317,25 @@ def client_app_version() -> str:
 def billing_app_version() -> str:
     """billing/claim 通道版本唯一真相源（version_tracker 运行期可直接重赋）。"""
     return BILLING_APP_VERSION
+
+
+def billing_source_headers(profile) -> dict[str, str]:
+    """ZCode 客户端标准来源头（createTelemetryCore / billing 族共用，2026-12-04 对齐 4.1.2）。"""
+    ver = billing_app_version()
+    return {
+        "Content-Type": "application/json",
+        "User-Agent": f"ZCode/{ver}",
+        "HTTP-Referer": BILLING_REFERER,
+        "X-Title": BILLING_TITLE,
+        "X-ZCode-App-Version": ver,
+        "X-Platform": profile.platform_full,
+        "X-Release-Channel": BILLING_RELEASE_CHANNEL,
+        "X-Client-Language": profile.language,
+        "X-Client-Timezone": profile.timezone,
+        "X-Os-Category": profile.os_category,
+        "X-Os-Version": profile.os_version,
+        "X-Device-Mid": profile.device_mid,
+    }
 
 
 def set_active_version(new_version: str) -> str:
@@ -306,7 +354,7 @@ def set_active_version(new_version: str) -> str:
     billing 族无正文锁、且上游按版本分流活动投放（<3.18.2 零投放），
     跟随 messages 钳制会把 billing 版本打回 3.17.2 丢投放。
     """
-    global CLIENT_APP_VERSION, USER_AGENT, X_ZCODE_APP_VERSION, CLIENT_CONFIGS_QUERY
+    global CLIENT_APP_VERSION, USER_AGENT, CLIENT_CONFIGS_QUERY
     v = str(new_version or "").strip().lstrip("vV").strip()
     if not v:
         return CLIENT_APP_VERSION
@@ -314,7 +362,6 @@ def set_active_version(new_version: str) -> str:
         v = PROMPT_ALIGNED_VERSION
     CLIENT_APP_VERSION = v
     USER_AGENT = f"ZCode/{v}"
-    X_ZCODE_APP_VERSION = v
     CLIENT_CONFIGS_QUERY = f"app_version={v}"
     try:
         from . import settings

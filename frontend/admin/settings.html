@@ -29,8 +29,8 @@
     </div>
     <div class="settings-row">
       <label>网关 API Key（可选）</label>
-      <div class="hint">设置后，调用 <code>/v1/messages</code> 须携带 <code>Authorization: Bearer &lt;key&gt;</code> 或 <code>x-api-key</code>。清空并保存可关闭校验（生产必须配置）。输入框显示掩码，未改动保存不会覆盖原值。</div>
-      <input class="input" id="gateway-key" type="password" placeholder="留空表示不启用" autocomplete="new-password">
+      <div class="hint">调用 <code>/v1/messages</code> 须携带 <code>Authorization: Bearer &lt;key&gt;</code> 或 <code>x-api-key</code>（需 ≥12 字符）。输入框显示掩码，留空或未改动保存不会覆盖原值。</div>
+      <input class="input" id="gateway-key" type="password" placeholder="至少 12 个字符" autocomplete="new-password">
     </div>
     <div class="settings-row">
       <label>额度刷新间隔（秒）</label>
@@ -133,7 +133,7 @@ async function load(){
     document.getElementById('account-concurrency').value=d.account_concurrency??2;
     document.getElementById('max-accounts').value=d.max_active_accounts??2;
     document.getElementById('bigmodel-channel').checked=!!d.bigmodel_channel_enabled;
-    document.getElementById('claim-round-interval').value=d.claim_round_interval??600;
+    document.getElementById('claim-round-interval').value=d.claim_round_interval??3600;
     document.getElementById('claim-round-stagger').value=d.claim_round_stagger??0;
     document.getElementById('claim-round-hours').value=d.claim_round_hours??'';
     const hint=document.getElementById('admin-key-default-hint');
@@ -267,13 +267,13 @@ async function saveSettings(){
   if(isNaN(claim_round_stagger)||claim_round_stagger<0)return showToast('领取错峰间隔必须是非负整数（0 = 关闭）','error');
   const claim_round_hours=document.getElementById('claim-round-hours').value.trim();
   if(claim_round_hours && claim_round_hours!=='*' &&
-     !claim_round_hours.replace(/，/g,',').split(',').every(p=>{const n=parseInt(p,10);return !p.trim()||(!isNaN(n)&&n>=0&&n<=23);}))
+     !claim_round_hours.replace(/，/g,',').split(',').every(p=>{const s=p.trim();if(!s)return true;if(!/^\d+$/.test(s))return false;const n=Number(s);return n>=0&&n<=23;}))
     return showToast('领取窗口必须是 0-23 的小时，逗号分隔（留空 = 全天）','error');
   const payload={quota_refresh_interval,max_active_accounts,account_concurrency,claim_round_interval,claim_round_stagger,claim_round_hours,
                  bigmodel_channel_enabled:document.getElementById('bigmodel-channel').checked,
                  auto_sync_client_version:document.getElementById('auto-sync-version').checked};
   if(!_isSecretMask(admin_key)) payload.admin_key=admin_key;
-  if(!_isSecretMask(gateway_key)) payload.gateway_key=gateway_key;
+  if(gateway_key && !_isSecretMask(gateway_key)) payload.gateway_key=gateway_key;
   try{
     await api('PUT','/settings',payload);
     if(payload.admin_key) await adminKey.set(payload.admin_key);

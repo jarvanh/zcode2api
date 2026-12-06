@@ -367,6 +367,41 @@ def test_captcha_solve_error_isinstance_not_string_match():
     assert claim._is_egress_reputation_failure(err)
 
 
+def test_solver_infra_failure_is_not_egress_reputation():
+    """求解机忙/拒绝/失联与出口 IP 无关：不得触发换绑 + ban（否则求解机一抖，全池节点被 ban 光）。"""
+    for msg in ("验证码求解失败: REMOTE_BUSY: 求解机忙（{\"ok\": false}）",
+                "验证码求解失败: REMOTE_FATAL: 求解机拒绝 HTTP 401 ...",
+                "验证码求解失败: REMOTE_FATAL: 远程求解未配置（...）",
+                "验证码求解失败: 远程求解服务不可用（ConnectError: ...）",
+                "验证码求解失败: 远程求解服务异常 HTTP 500: ..."):
+        assert not claim._is_egress_reputation_failure(CaptchaSolveError(msg)), msg
+    # 求解机正常工作但未果：仍是出口侧归因（换节点有意义）
+    for msg in ("验证码求解失败: slidex 求解未果（F001）",
+                "验证码求解失败: DEGRADED",
+                "验证码求解失败: 求解进程超时（>240s 被 SIGKILL，归因不可得）"):
+        assert claim._is_egress_reputation_failure(CaptchaSolveError(msg)), msg
+
+
+def test_solver_infra_failure_raises_without_rebalance(monkeypatch, tp_mode):
+    """包装器层：求解机忙 → 原样上抛，不换绑、不 ban（下拍加密复查轮自然重试）。"""
+    acc = _account()
+    err = CaptchaSolveError("验证码求解失败: REMOTE_BUSY: 求解机忙")
+    rebalances: list = []
+
+    async def fake_claim(account, plan_id=None, **kwargs):
+        raise err
+
+    async def fake_rebalance(*args, **kwargs):
+        rebalances.append(args)
+
+    monkeypatch.setattr(claim, "claim", fake_claim)
+    monkeypatch.setattr(claim, "_rebalance_for_claim", fake_rebalance)
+
+    with pytest.raises(CaptchaSolveError) as ei:
+        asyncio.run(claim_with_egress_retry(acc, "plan-x"))
+    assert ei.value is err and rebalances == []
+
+
 def test_acceptance_failure_breaks_plan_loop(monkeypatch, tp_mode):
     """验收失败（CaptchaSolveError 上抛）后本账号不再打第二个套餐（P4 止损）。"""
     from app.claim import auto_claim_all_plans
@@ -485,3 +520,65 @@ def test_preview_network_failure_triggers_rebalance_and_reprobe(monkeypatch, tp_
     outcomes = asyncio.run(auto_claim_all_plans(acc))
     assert calls == {"preview": 2, "rebalance": 1, "claim": 1}
     assert any(o["ok"] for o in outcomes)
+
+
+def test_marketing_touch_egress_propagates_when_preview_empty_only(monkeypatch, tp_mode):
+    """2026-12-04 根修：/billing/preview 返回空而 marketing/touch 遇出口故障时，
+    preview_plans 必须向上抛 ClaimError(egress_failure=True) 以触发换绑重探；
+    若 /billing/preview 已有常规套餐，则不因 touch 故障阻断已拿到的套餐。
+    """
+    acc = _account()
+
+    async def fake_billing_empty_preview(account, method, path, **kwargs):
+        if path == "/billing/preview":
+            return {"code": 0, "data": {"plans": []}}
+        raise ClaimError("上游网络错误: All connection attempts failed", egress_failure=True)
+
+    monkeypatch.setattr(claim, "_billing_request", fake_billing_empty_preview)
+    with pytest.raises(ClaimError) as exc_info:
+        asyncio.run(claim.preview_plans(acc))
+    assert exc_info.value.egress_failure is True
+
+    # 对照：/billing/preview 已有套餐时，touch 网络故障只记录不阻断
+    async def fake_billing_with_plan(account, method, path, **kwargs):
+        if path == "/billing/preview":
+            return {"code": 0, "data": {"plans": [{"plan_id": "regular-1", "name": "R", "priority": 1}]}}
+        raise ClaimError("上游网络错误: All connection attempts failed", egress_failure=True)
+
+    monkeypatch.setattr(claim, "_billing_request", fake_billing_with_plan)
+    plans = asyncio.run(claim.preview_plans(acc))
+    assert [p["plan_id"] for p in plans] == ["regular-1"]
+
+
+def test_marketing_touch_confirm_sent_after_claim_best_effort(monkeypatch, tp_mode):
+    """领取成功且携带 campaign_id 时发送 marketing/touch/action confirm（best-effort）。"""
+    from app.claim import auto_claim_all_plans
+
+    acc = _account()
+    posted: list[tuple[str, str, dict]] = []
+
+    async def fake_preview(account, **kwargs):
+        return [{
+            "plan_id": "zcode-v3-start-plan-1204",
+            "name": "ZCODE WEEKEND BUILD",
+            "priority": 100,
+            "grants": [],
+            "campaign_id": "cmp-1204",
+        }]
+
+    async def fake_claim(account, plan_id=None, **kwargs):
+        return {"plan_id": plan_id, "plan_name": "ZCODE WEEKEND BUILD"}
+
+    async def fake_billing(account, method, path, **kwargs):
+        posted.append((method, path, kwargs.get("json") or {}))
+        raise RuntimeError("confirm 瞬态失败不应拖垮已成功领取")
+
+    monkeypatch.setattr(claim, "preview_plans", fake_preview)
+    monkeypatch.setattr(claim, "claim", fake_claim)
+    monkeypatch.setattr(claim, "_billing_request", fake_billing)
+    monkeypatch.setattr(claim, "_ACTIVATION_REPORTED", {acc.id: claim._today_key()}, raising=False)
+
+    outcomes = asyncio.run(auto_claim_all_plans(acc))
+    assert len(outcomes) == 1 and outcomes[0]["ok"] is True
+    assert posted == [("POST", settings.ZCODE_MARKETING_TOUCH_ACTION_URL,
+                       {"campaign_id": "cmp-1204", "action_type": "confirm"})]

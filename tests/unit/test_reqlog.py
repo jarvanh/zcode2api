@@ -321,6 +321,7 @@ class TestConcurrencyMeter:
                             {"client": 0, "slot": 0, "queue": 0, "at": 0.0, "kind": ""})
         monkeypatch.setattr(reqlog, "_conc_min", {})
         monkeypatch.setattr(reqlog, "_conc_day", "")
+        monkeypatch.setattr(reqlog, "_conc_flushed", -1)
         reqlog.register_slot_source(None)
 
     def test_client_peak_tracks_inflight(self, monkeypatch):
@@ -400,7 +401,7 @@ class TestConcurrencyMeter:
         """无 running loop 时返回 None 而不是抛（create_app 单测路径）。"""
         assert reqlog.start_sampler() is None
 
-    def test_minute_rollover_keeps_curve_and_writes_once(self, monkeypatch, tmp_path):
+    def test_minute_rollover_keeps_curve_and_writes_once(self, monkeypatch, tmp_path, fresh_app):
         """跨分钟：面板曲线要保留已结束的分钟（不能只留当前一分钟），
         但磁盘每分钟只写一次（水位线去重，否则 jsonl 会被心跳刷爆）。"""
         from pathlib import Path
@@ -409,6 +410,8 @@ class TestConcurrencyMeter:
         clock = {"m": 600}
         monkeypatch.setattr(reqlog, "_bj_minute",
                             lambda ts=None: ("2026-11-04", clock["m"]))
+        # 固定日期在 30 天保留窗口外，_conc_prune 会清掉旧分钟；本用例只验水位线去重
+        monkeypatch.setattr(reqlog, "_conc_prune", lambda data_dir: None)
 
         reqlog.begin("w1", "messages", "m", False, "")
         reqlog.sample()                 # 分钟 600 采样
@@ -420,7 +423,8 @@ class TestConcurrencyMeter:
         minutes = [b["t"] for b in reqlog.conc_snapshot()["minutes"]]
         assert minutes == [600, 601, 602], f"面板曲线丢失已结束分钟: {minutes}"
         rows = [line for line in
-                next(Path(tmp_path).glob("conc-*.jsonl")).read_text().splitlines() if line]
+                next((Path(tmp_path) / "data").glob("conc-*.jsonl")).read_text().splitlines()
+               if line]
         ts = [json.loads(r)["t"] for r in rows]
         assert ts.count(600) == 1, f"分钟重复落盘: {ts}"
 

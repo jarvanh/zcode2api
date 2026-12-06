@@ -11,11 +11,12 @@ solver_pw.js（puppeteer 路线）保留作回滚：ZCODE_CAPTCHA_SOLVER=pw。
 阿里云无痕验证信任真实浏览器环境，happy-dom 伪造路线 2026-09 起被风控
 「unusual activity」全拒（solver.js 仅作 ZCODE_CAPTCHA_SOLVER=legacy 回滚）。
 
-solver_pw.js（puppeteer 路线）保留作回滚：ZCODE_CAPTCHA_SOLVER=pw。
-阿里云无痕验证信任真实浏览器环境，happy-dom 伪造路线 2026-09 起被风控
-「unusual activity」全拒（solver.js 仅作 ZCODE_CAPTCHA_SOLVER=legacy 回滚）。
+remote（ZCODE_CAPTCHA_SOLVER=remote，2026-12-05）：求解卸载到算力足够的内网
+求解机（captcha_node/solver_server.py，现网 tebi）。hub 把账号绑定的出口代理
+URL 原样发给求解机，同一出口解、verifyParam 原样回——出口铁律不变。动机 =
+google-vps-next（e2-micro 958MiB）本机 Chromium 恒超 240s 被 SIGKILL。
 
-架构对齐 zapi captcha.ts 预解池 + captcha-pool.ts 韧性机制：
+架构对齐 zapi captcha.ts 的预解池设计：
 - 热路径永不等待：请求到来时直接从池里取一枚已解好的 token（亚毫秒），
   后台任务持续补充库存（目标 min，上限 max）。
 - token 时效：verifyParam 实际 TTL ~2 分钟，池内按 FIFO + 年龄淘汰，
@@ -324,6 +325,26 @@ def _timeout_attribution(attribution: str | None) -> bool:
     return "TIMEOUT" in up or "DEADLINE" in up or "求解进程超时" in attribution
 
 
+# 求解机基础设施级失败（求解机忙 / 拒绝 / 失联 / 配置缺失）：与出口 IP 无关。
+# claim 链不得据此换绑或 ban 节点——否则求解机一抖，全池健康节点被 ban 光
+# （2026-12-05；当日 00:04 求解超时就已被当「IP 信誉型」误换两次出口）。
+_SOLVER_INFRA_MARKERS = (
+    "REMOTE_BUSY", "REMOTE_FATAL",
+    "远程求解服务不可用", "远程求解服务异常", "远程求解响应非 JSON",
+    "远程求解响应结构异常", "远程求解未配置", "远程求解返回空 param",
+)
+
+
+def is_solver_infra_failure(err: BaseException | str | None) -> bool:
+    """求解失败是否属于求解机基础设施问题（而非出口 IP 信誉）。
+
+    只认 _run_solver_remote 自产的前缀/文案；求解机正常工作但未果
+    （slidex 求解未果 / DEGRADED / 求解超时）仍按出口侧归因。
+    """
+    text = err if isinstance(err, str) else str(err or "")
+    return any(marker in text for marker in _SOLVER_INFRA_MARKERS)
+
+
 class CaptchaManager:
     def __init__(self) -> None:
         # 按出口分池：token 只能用在签发它的那个出口上，混池会让请求与
@@ -521,6 +542,13 @@ class CaptchaManager:
         """启动后台补充循环（main.py lifespan 调用）。"""
         if self._refill_task is None or self._refill_task.done():
             self._refill_task = asyncio.create_task(self._refill_loop())
+        # 求解器生效配置留痕（2026-12-05）：生产曾按代码常量名写 env 键
+        # （ZCODE_CAPTCHA_MAX_CONCURRENT_SOLVES，代码读的是 _MAX_SOLVES），「降到 1」
+        # 的缓解静默空操作——启动把实际生效值打出来，误配当场可见。
+        remote = f" → {settings.CAPTCHA_REMOTE_URL}" if settings.CAPTCHA_SOLVER_MODE == "remote" else ""
+        logs.info("captcha",
+                  f"求解器模式={settings.CAPTCHA_SOLVER_MODE}{remote}，"
+                  f"并发上限={settings.CAPTCHA_MAX_CONCURRENT_SOLVES}")
 
     async def close(self) -> None:
         if self._refill_task and not self._refill_task.done():
@@ -780,7 +808,8 @@ class CaptchaManager:
 
     async def get_verify_param(self, egress_tag: str | None = None,
                                proxy_url: str | None = None,
-                               retries: int | None = None) -> tuple[str, str | None]:
+                               retries: int | None = None,
+                               proxy: str | None = None) -> tuple[str, str | None]:
         """取一枚可用 token：池内直取 → 池空竞速现解 → 宽限窗口等补货。
 
         `egress_tag` 必须是本次请求真实使用的出口（`proxy` / `direct`），
@@ -795,6 +824,7 @@ class CaptchaManager:
         取用即打点 _last_take_at——闲置停解由任意请求唤醒（对齐 zapi wake）。
         """
         self._last_take_at = time.monotonic()
+        proxy_url = proxy_url or proxy  # 上游调用口径 proxy= 别名
         tag = egress_tag or self.hot_egress()
         key = self._egress_key(tag, proxy_url)
         hot_key = self._egress_key(self.hot_egress(), None)
@@ -808,12 +838,20 @@ class CaptchaManager:
 
         # 2) 池空/全过期/非热路径出口：竞速现解（对齐 zapi takeToken：
         #    空池到达本身即扩容信号）
-        config = (await self.fetch_config(tag, proxy_url=proxy_url)
+        config = (await self.fetch_config(tag, proxy=proxy_url)
                   if proxy_url else await self.fetch_config(tag))
         raced_kw = {"proxy_url": proxy_url}
         if retries is not None:
             raced_kw["max_retries"] = retries
-        token = await self._solve_raced(config, key, **raced_kw)
+        # 非热路径出口（账号绑定代理池，如 per-account 模式）走同步现解：
+        # 该出口没有后台补货池，并行竞速没有「已有 token 在池」可利用，反而
+        # 让永久性拒绝（REMOTE_FATAL）的第二路继续打求解机。热路径保留竞速。
+        if key != hot_key:
+            token, err = await self._solve_one(config, tag, **raced_kw)
+            if token is None:
+                raise CaptchaSolveError(f"验证码求解失败: {err or '多次重试无结果'}")
+        else:
+            token = await self._solve_raced(config, key, **raced_kw)
         if token is not None:
             self._mark_issued(token)
             if key == hot_key:
@@ -906,6 +944,7 @@ class CaptchaManager:
     async def _solve_one(self, config: dict, tag: str = egress.DIRECT,
                          proxy_url: str | None = None,
                          max_retries: int | None = None,
+                         proxy: str | None = None,
                          ) -> tuple[_Token | None, str | None]:
         """跑满重试预算求一枚 token。返回 (token | None, 最终归因 | None)。
 
@@ -916,6 +955,8 @@ class CaptchaManager:
         `max_retries`：重试预算覆盖——claim 链传小值防单号长尾吃穿领取窗口；
         None = settings.CAPTCHA_SOLVE_RETRIES 全量。
         """
+        proxy_url = proxy_url or proxy  # 上游调用口径 proxy= 别名
+        proxy_url = proxy_url or proxy  # 上游调用口径 proxy= 别名
         scene = config.get("sceneId") or constants.CAPTCHA_DEFAULTS["sceneId"]
         region = config.get("region") or constants.CAPTCHA_DEFAULTS["region"]
         prefix = config.get("prefix") or constants.CAPTCHA_DEFAULTS["prefix"]
@@ -957,9 +998,19 @@ class CaptchaManager:
             attribution = fail_code or last_err or attribution
             self._last_error = attribution
             logs.warn("captcha", f"第 {attempt}/{retries} 次求解未果: {attribution}")
-            # 环境级失败快速止损（上游 2.7.60）：DEGRADED = 阿里云对 headless
-            # 无痕判定收紧（TP 出口与直连 CN 同窗全灭）——换 context/进程都
-            # 改变不了，4 连重试 × 240s 纯白烧。
+            # 远程求解永久性拒绝（2026-12-05）：口令错 / 来源不在白名单 / 入参被拒 /
+            # 无出口代理——重试改变不了结果，首次即止（与 DEGRADED 同级止损）。
+            # 求解机忙（REMOTE_BUSY）不计入：_run_solver_remote 已在求解预算内排队。
+            if "REMOTE_FATAL" in (attribution or ""):
+                logs.warn("captcha",
+                          f"远程求解拒绝（永久性）——止损，不再重试（出口={tag}）")
+                break
+            # 环境级失败快速止损（2.7.60 实弹定案）：DEGRADED = 阿里云对
+            # headless 无痕的判定收紧（2026-11-18 深夜对照实验：TP 出口与
+            # 直连 CN 同窗全灭，同形态「假成功回调降级 param + popup 不出」
+            # ——与出口 IP 无关）。换 context / 换求解进程都无法改变环境
+            # 判定，4 连重试 × 240s 预算纯白烧（每号 16 分钟）+ 反复暴露
+            # 求解行为指纹。归因为 DEGRADED 时直接放弃本轮后续重试。
             if "DEGRADED" in (attribution or ""):
                 logs.warn("captcha",
                           f"求解归因 DEGRADED（headless 判定收紧，环境级失败）——止损，"
@@ -988,9 +1039,107 @@ class CaptchaManager:
     ) -> tuple[str | None, str | None]:
         """求解一次。返回 (param | None, fail_code | None)——fail_code 为求解器
         内部归因（SLIDEX_FAIL 码 / 求解超时），异常仍向上抛。"""
+        if settings.CAPTCHA_SOLVER_MODE == "remote":
+            return await self._run_solver_remote(scene, region, prefix, tag, proxy)
         if settings.CAPTCHA_SOLVER_MODE == "slidex":
             return await self._run_solver_slidex(scene, region, prefix, tag, proxy)
         return await self._run_solver_pw(scene, region, prefix, tag, proxy)
+
+    async def _run_solver_remote(
+        self, scene: str, region: str, prefix: str, tag: str, proxy: str | None,
+    ) -> tuple[str | None, str | None]:
+        """remote 路线（2026-12-05）：Chromium 求解卸载到算力足够的内网求解机
+        （captcha_node/solver_server.py，现网 tebi）。
+
+        动机：google-vps-next（e2-micro 958MiB / 0.25 vCPU）本机求解恒超 240s 被
+        SIGKILL（12-05 00:04–00:17 两次领取 × 2 次求解全灭），活动套餐投放看得见
+        也领不了。出口对齐口径与本地两条路线逐字一致：proxy 参数优先，其次按
+        tag 取 env 代理。远程模式**必须**有显式出口代理——求解机的直连出口 ≠
+        hub 的直连出口，token 与请求 IP 对不上 = 3012，所以无代理时响亮失败
+        而不求解。代理 URL 原样发给求解机：TP 网关按 username 粘性绑定，两台
+        机器走同一 URL = 同一出口节点（12-04 实弹：tebi 同出口解出的码提交 hub
+        claim 通过验签）。返回契约与本地路线一致：(param | None, fail_code | None)。
+        """
+        if not (settings.CAPTCHA_REMOTE_URL and settings.CAPTCHA_REMOTE_TOKEN):
+            # 带 REMOTE_FATAL：_solve_one 首次即止（缺配置重试多少次都一样）
+            raise RuntimeError(
+                "REMOTE_FATAL: 远程求解未配置（ZCODE_CAPTCHA_REMOTE_URL / "
+                "ZCODE_CAPTCHA_REMOTE_TOKEN）")
+        solver_proxy = proxy if proxy is not None else (
+            egress.proxy_url() if tag == egress.PROXY else None)
+        if not solver_proxy:
+            return None, ("REMOTE_FATAL: 远程求解要求显式出口代理（直连出口的 token "
+                          "与请求 IP 无法对齐）")
+        timeout = settings.CAPTCHA_SOLVE_TIMEOUT
+        if not await self._remote_solver_alive():
+            # 求解机失联时快速失败：求解机侧 mesh 是「先接后转」（TCP 秒成、请求
+            # 吊到超时），不预探就是每号白等「求解预算 × 重试次数」才归因
+            return None, "远程求解服务不可用（求解机 /health 探测失败）"
+        payload = {"scene": scene, "region": region, "prefix": prefix,
+                   "proxy": solver_proxy, "timeout_s": timeout}
+        headers = {"Authorization": f"Bearer {settings.CAPTCHA_REMOTE_TOKEN}"}
+        queue_started: float | None = None  # 首次「求解机忙」的时刻（排队总预算锚点）
+        while True:
+            started = time.monotonic()
+            try:
+                async with httpx.AsyncClient(
+                        timeout=timeout + settings.CAPTCHA_REMOTE_GRACE, trust_env=False,
+                ) as client:
+                    res = await client.post(settings.CAPTCHA_REMOTE_URL,
+                                            json=payload, headers=headers)
+            except httpx.HTTPError as err:
+                raise RuntimeError(
+                    f"远程求解服务不可用（{type(err).__name__}: {err}）") from err
+            if res.status_code != 503:
+                break
+            # 求解机并发槽满 / 内存闸值（REMOTE_BUSY / MEM_GUARD）：排队信号而非
+            # 环境失败——在求解预算内退避重试，不占 _solve_one 的重试次数。
+            wait = settings.CAPTCHA_REMOTE_BUSY_WAIT
+            queue_started = queue_started if queue_started is not None else started
+            if time.monotonic() + wait - queue_started >= timeout:
+                return None, f"REMOTE_BUSY: 求解机忙（{res.text[:120]}）"
+            await asyncio.sleep(wait)
+        if res.status_code in (401, 403, 422):
+            # 口令错 / 来源不在白名单 / 入参被拒：重试改变不了结果
+            return None, f"REMOTE_FATAL: 求解机拒绝 HTTP {res.status_code} {res.text[:160]}"
+        if res.status_code != 200:
+            raise RuntimeError(f"远程求解服务异常 HTTP {res.status_code}: {res.text[:160]}")
+        try:
+            body = res.json()
+        except ValueError as err:
+            raise RuntimeError(f"远程求解响应非 JSON: {res.text[:160]}") from err
+        if not isinstance(body, dict):
+            raise RuntimeError("远程求解响应结构异常")
+        if body.get("ok"):
+            param = str(body.get("param") or "").strip()
+            if not param:
+                return None, "远程求解返回空 param"
+            logs.info("captcha", f"远程求解成功（{time.monotonic() - started:.1f}s）")
+            return param, None
+        fail_code = str(body.get("fail_code") or "").strip() or "多次重试无结果"
+        tail = [str(line) for line in (body.get("stderr_tail") or []) if str(line).strip()]
+        if tail:
+            logs.warn("captcha", f"远程求解 stderr: {' | '.join(tail[-3:])}")
+        return None, fail_code
+
+    _REMOTE_HEALTH_TTL = 30.0
+    _remote_health_ok_until = 0.0  # 类级缓存（time.monotonic 时刻）：下次必须重探 /health 的时点
+
+    async def _remote_solver_alive(self) -> bool:
+        """求解机 /health 快探（5s 超时），通过后缓存 30s——每 30s 只多一次内网 GET
+        （mesh 实测 ~0.4s），求解机失联时 5s 内归因而非吊满求解预算。"""
+        if time.monotonic() < CaptchaManager._remote_health_ok_until:
+            return True
+        parts = urlsplit(settings.CAPTCHA_REMOTE_URL)
+        try:
+            async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+                res = await client.get(f"{parts.scheme}://{parts.netloc}/health")
+            alive = res.status_code == 200
+        except httpx.HTTPError:
+            alive = False
+        if alive:
+            CaptchaManager._remote_health_ok_until = time.monotonic() + self._REMOTE_HEALTH_TTL
+        return alive
 
     async def _run_solver_slidex(
         self, scene: str, region: str, prefix: str, tag: str,

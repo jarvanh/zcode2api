@@ -20,6 +20,8 @@ def test_messages_urls():
 def test_billing_base():
     assert constants.BILLING_BASE == "https://zcode.z.ai/api/v1/zcode-plan"
     assert constants.MARKETING_TOUCH_URL == "https://zcode.z.ai/api/v1/marketing/touch"
+    assert constants.MARKETING_TOUCH_ACTION_PATH == "/api/v1/marketing/touch/action"
+    assert constants.MARKETING_TOUCH_ACTION_URL == "https://zcode.z.ai/api/v1/marketing/touch/action"
     assert constants.ELECTRON_MANIFEST_URL == "https://zcode.z.ai/api/v1/releases/electron/manifest?platform=darwin-aarch64&channel=1"
 
 
@@ -33,7 +35,6 @@ def test_set_active_version():
         # billing 版本由 version_tracker 独立跟随，不再被此函数钳回丢投放
         assert constants.BILLING_APP_VERSION == billing_orig
         assert constants.USER_AGENT == "ZCode/3.17.0"
-        assert constants.X_ZCODE_APP_VERSION == "3.17.0"
         assert constants.CLIENT_CONFIGS_QUERY == "app_version=3.17.0"
         # v/V 前缀必须剥离（官方 X-ZCode-App-Version 为纯数字形态，"ZCode/v3"
         # 是指纹漂移）；空串/裸 v 不改动现状
@@ -97,7 +98,6 @@ def test_client_version_single_source():
     assert constants.CLIENT_APP_VERSION == "4.1.2"
     # 版本头初始值必须等于提示词正文所属版本（否则一启动就错版）
     assert constants.CLIENT_APP_VERSION == constants.PROMPT_ALIGNED_VERSION
-    assert constants.X_ZCODE_APP_VERSION == constants.CLIENT_APP_VERSION
     assert constants.USER_AGENT == f"ZCode/{constants.CLIENT_APP_VERSION}"
     assert constants.CLIENT_PLATFORM == "darwin-arm64"  # asar TH() = platform-arch
 
@@ -169,6 +169,8 @@ def test_settings_upstream_defaults_from_constants():
     assert settings.UPSTREAM["zai_fallback"] == constants.MESSAGES_URLS["zai_fallback"]
     assert settings.UPSTREAM["bigmodel"] == constants.MESSAGES_URLS["bigmodel"]
     assert settings.ZCODE_BILLING_BASE == constants.BILLING_BASE
+    assert settings.ZCODE_MARKETING_TOUCH_URL == constants.MARKETING_TOUCH_URL
+    assert settings.ZCODE_MARKETING_TOUCH_ACTION_URL == constants.MARKETING_TOUCH_ACTION_URL
     # 跨 provider 降级顺序默认 zai → bigmodel（Magpie 模式）
     assert settings.PROVIDER_FALLBACK_ORDER == ("zai", "bigmodel")
 

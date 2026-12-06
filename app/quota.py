@@ -20,6 +20,7 @@ from .quota_windows import pending_plan_start
 from .store import store
 
 _DEVICE_MID: str | None = None
+_sleep = asyncio.sleep  # 测试注入点
 
 
 def device_mid() -> str:
@@ -58,21 +59,8 @@ def _auth_headers(account: Account) -> dict:
     from .fingerprint import profile_for
 
     profile = profile_for(account)
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": f"ZCode/{constants.billing_app_version()}",
-        "HTTP-Referer": constants.BILLING_REFERER,
-        "X-Title": constants.BILLING_TITLE,
-        "X-ZCode-App-Version": constants.billing_app_version(),
-        "X-Platform": profile.platform_full,
-        "X-Release-Channel": constants.BILLING_RELEASE_CHANNEL,
-        "X-Client-Language": profile.language,
-        "X-Client-Timezone": profile.timezone,
-        "X-Os-Category": profile.os_category,
-        "X-Os-Version": profile.os_version,
-        "X-Device-Mid": profile.device_mid,
-        "x-request-id": str(uuid.uuid4()),
-    }
+    headers = constants.billing_source_headers(profile)
+    headers["x-request-id"] = str(uuid.uuid4())
     if account.mode == "jwt" and account.jwt_token:
         headers["Authorization"] = f"Bearer {account.jwt_token}"
     elif account.api_key:
@@ -156,19 +144,24 @@ async def fetch_quota(account: Account) -> dict:
         async def _get(path: str):
             # x-request-id 每请求全新（2.7.86 review P3）：三路并发共享一份
             # headers 时同 ID 三连发，官方客户端每请求独立——复制后重写该头。
-            req_headers = dict(headers)
-            req_headers["x-request-id"] = str(uuid.uuid4())
-            try:
-                return await client.get(f"{base}{path}", headers=req_headers)
-            except httpx.HTTPError as exc:
-                # 传输层失败留痕（2026-11-22 迭代二 F2）：三路全 None 时 fetch_quota
-                # 走「billing 为空」分支零输出——出口/网络整夜故障 = 16 轮静默失败，
-                # opslog 告警守护永远看不到 quota 链失明。此处逐次 warn（每次刷新
-                # 每路至多一条），与业务错误留痕同口径。
-                logs.warn("quota",
-                          f"账号 {account.name} billing {path} 传输层失败: "
-                          f"{type(exc).__name__}")
-                return None
+            for attempt in (1, 2):
+                req_headers = dict(headers)
+                req_headers["x-request-id"] = str(uuid.uuid4())
+                try:
+                    return await client.get(f"{base}{path}", headers=req_headers)
+                except httpx.TransportError as exc:
+                    if attempt == 1:
+                        await _sleep(1.5)
+                        continue
+                    logs.warn("quota",
+                              f"账号 {account.name} billing {path} 传输层失败: "
+                              f"{type(exc).__name__}")
+                    return None
+                except httpx.HTTPError as exc:
+                    logs.warn("quota",
+                              f"账号 {account.name} billing {path} 传输层失败: "
+                              f"{type(exc).__name__}")
+                    return None
 
         billing_res, balance_res, usage_res = await asyncio.gather(
             _get("/billing/current"),
@@ -236,82 +229,67 @@ async def fetch_quota(account: Account) -> dict:
     if billing_res is not None and billing_res.status_code == 200:
         try:
             data = billing_res.json()
-            result["billing"] = data
-            code = business_error.business_code(data)
-            if code is not None:
-                errors["current"] = code
-            else:
-                billing_ok = True
-                billing_plans = (data.get("data") or {}).get("plans") or []
-                # 归并进 plans_by_id（不在此直接写 account.plans）：current 与
-                # balance 的 plans 按 plan_id 合并后再统一赋值，避免投放空窗时
-                # current 的空列表把 balance 已生效套餐洗掉（2026-10-31 实证）。
-                # 2.7.33 补强：归并结果为空同样不覆盖——billing/current 偶发回
-                # 空数组会把已知套餐洗掉，plan_kind 退化成「未知」、赠送池判定
-                # 失效；赋值条件见下方 plans_by_id 非空。
-                plans_source_ok = _collect_plans(data) or plans_source_ok
-
-        except (ValueError, KeyError):
+            if isinstance(data, dict):
+                result["billing"] = data
+                code = business_error.business_code(data)
+                if code is not None:
+                    errors["current"] = code
+                else:
+                    billing_ok = True
+                    billing_plans = (data.get("data") or {}).get("plans") or []
+                    # 归并进 plans_by_id（不在此直接写 account.plans）：current 与
+                    # balance 的 plans 按 plan_id 合并后再统一赋值，避免投放空窗时
+                    # current 的空列表把 balance 已生效套餐洗掉（2026-10-31 实证）。
+                    plans_source_ok = _collect_plans(data) or plans_source_ok
+        except (ValueError, KeyError, TypeError):
             pass
 
     quota_map: dict = {}
     if balance_res is not None and balance_res.status_code == 200:
         try:
             data = balance_res.json()
-            result["balance"] = data
-            code = business_error.business_code(data)
-            if code is not None:
-                errors["balance"] = code
-            # balance 也带 plans[]（含 plan_id）：`/billing/current` 偶发失败或
-            # 投放空窗时，这里就是套餐类型的唯一来源——少了它 trial 号会退化
-            # 成「未知套餐」，拿不到体验档的并发收紧（见 models.Account.plan_kind）。
-            # 归并由下方 plans_source_ok 统一做，此处不直接赋值（否则会与 current
-            # 的归并结果互相覆盖）。
-            # 2.7.64（上游）：balance 成功且 plans/balances 双空 = 上游明确「没东西」，
-            # 用于过期套餐确认链；业务错误时按 code 短路。
-            bal_plans = (data.get("data") or {}).get("plans") or []
-            bal_windows = (data.get("data") or {}).get("balances") or []
-            if code is None:
-                balance_empty = not bal_plans and not bal_windows
-            # 注意：quota_verified_at **不在这里**打点。balance 200 但 balances
-            # 为空（新号 billing 全空形态，见下方注释）时什么也没确认——此时
-            # 打点会把旧的过期快照误升格为「过期后实查确认」，正好把 2.7.8
-            # 要救的号从另一扇门判死。打点在下方 quota_map 非空分支。
-
-            for bal in [b for b in (data.get("data") or {}).get("balances") or []
-                        if code is None]:
-                name = bal.get("show_name") or bal.get("model") or "model"
-                window = {
-                    "total": bal.get("total_units"),
-                    "used": bal.get("used_units"),
-                    "remaining": bal.get("remaining_units"),
-                    "expires_at": bal.get("expires_at"),
-                }
-                prev = quota_map.get(name)
-                if prev:
-                    # 防御：同模型多窗口（如日窗 + 一次性）合并，避免后者覆盖前者。
-                    # 2.7.68：任一侧 remaining/total/used 缺失（None）= 未知，
-                    # 合并结果保持 None——旧实现 `(x or 0) + (y or 0)` 把未知
-                    # 硬算成 0，window_usable 从「未知但有量」翻转为 False，
-                    # 状态机据此误判 EXHAUSTED（与 2.7.8 要救的形态同型）。
-                    for k in ("total", "used", "remaining"):
-                        a, b = prev.get(k), window.get(k)
-                        prev[k] = None if (a is None or b is None) else (a + b)
-                    # expires_at 保留**更晚**的那个。该字段线上是 epoch 秒、
-                    # 快照里也出现过 ISO8601 字符串，直接 max() 会按字典序比
-                    # （str 与 int 混型甚至 TypeError），必须先归一成 epoch 再挑。
-                    prev_end = expires_epoch(prev.get("expires_at"))
-                    new_end = expires_epoch(window.get("expires_at"))
-                    if new_end is not None and (prev_end is None or new_end > prev_end):
-                        prev["expires_at"] = window.get("expires_at")
-                    # 预期路径的常规合并（同名模型日窗+一次性并存是上游常态，
-                    # 每次刷新都会走到）：info 级留痕即可，warn 会刷屏——线上
-                    # 实测 30 分钟窗口 6+ 次，淹没真告警（2.7.54 巡检）。
-                    logs.info("quota", f"balance 同名窗口 {name} 已合并")
-                else:
-                    quota_map[name] = window
-            plans_source_ok = _collect_plans(data) or plans_source_ok
-        except (ValueError, KeyError):
+            if isinstance(data, dict):
+                result["balance"] = data
+                code = business_error.business_code(data)
+                if code is not None:
+                    errors["balance"] = code
+                # balance 也带 plans[]（含 plan_id）：`/billing/current` 偶发失败或
+                # 投放空窗时，这里就是套餐类型的唯一来源。归并由 plans_source_ok
+                # 统一做，此处不直接赋值（否则与 current 归并结果互相覆盖）。
+                bal_plans = (data.get("data") or {}).get("plans") or []
+                bal_windows = (data.get("data") or {}).get("balances") or []
+                if code is None:
+                    balance_empty = not bal_plans and not bal_windows
+                # quota_verified_at 不在这里打点（balance 200 但 balances 空形态度）。
+                for bal in [b for b in (data.get("data") or {}).get("balances") or []
+                            if code is None]:
+                    if not isinstance(bal, dict):
+                        continue
+                    name = bal.get("show_name") or bal.get("model") or "model"
+                    window = {
+                        "total": bal.get("total_units"),
+                        "used": bal.get("used_units"),
+                        "remaining": bal.get("remaining_units"),
+                        "expires_at": bal.get("expires_at"),
+                    }
+                    prev = quota_map.get(name)
+                    if prev:
+                        for k in ("total", "used", "remaining"):
+                            a, b = prev.get(k), window.get(k)
+                            if (isinstance(a, (int, float)) and not isinstance(a, bool)
+                                    and isinstance(b, (int, float)) and not isinstance(b, bool)):
+                                prev[k] = a + b
+                            else:
+                                prev[k] = None
+                        prev_end = expires_epoch(prev.get("expires_at"))
+                        new_end = expires_epoch(window.get("expires_at"))
+                        if new_end is not None and (prev_end is None or new_end > prev_end):
+                            prev["expires_at"] = window.get("expires_at")
+                        logs.info("quota", f"balance 同名窗口 {name} 已合并")
+                    else:
+                        quota_map[name] = window
+                plans_source_ok = _collect_plans(data) or plans_source_ok
+        except (ValueError, KeyError, TypeError):
             pass
 
     if plans_source_ok and plans_by_id:
@@ -330,13 +308,14 @@ async def fetch_quota(account: Account) -> dict:
     if usage_res is not None and usage_res.status_code == 200:
         try:
             data = usage_res.json()
-            code = business_error.business_code(data)
-            if code is not None:
-                errors["usage"] = code
-            else:
-                account.usage = data.get("data") or {}
-                result["usage"] = account.usage
-        except (ValueError, KeyError):
+            if isinstance(data, dict):
+                code = business_error.business_code(data)
+                if code is not None:
+                    errors["usage"] = code
+                else:
+                    account.usage = data.get("data") or {}
+                    result["usage"] = account.usage
+        except (ValueError, KeyError, TypeError):
             pass
 
     # 赠送池有效性不依赖 balance 是否返回窗口（2.7.33）：balance 空但 plans
@@ -484,6 +463,25 @@ async def fetch_quota(account: Account) -> dict:
         for w_name, w in quota_map.items():
             if window_usable(w, now):
                 _pg_clear(account.id, w_name)
+        if has_bonus:
+            for plan_obj in [account.plan, *(account.plans or [])]:
+                if not isinstance(plan_obj, dict):
+                    continue
+                plan_end = expires_epoch(plan_obj.get("ends_at") or plan_obj.get("expires_at"))
+                if plan_end is not None and plan_end < now:
+                    continue
+                for ent in plan_obj.get("entitlements") or []:
+                    if not isinstance(ent, dict) or ent.get("period") != "one_time":
+                        continue
+                    eff = expires_epoch(ent.get("effective_at"))
+                    if eff is None or eff > now:
+                        continue
+                    end = expires_epoch(ent.get("ends_at") or ent.get("expires_at"))
+                    if end is not None and end < now:
+                        continue
+                    ent_name = str(ent.get("show_name") or ent.get("model") or "").strip()
+                    if ent_name:
+                        _pg_clear(account.id, ent_name)
 
     store.update_account(account)
     # 「三路全业务错误」才整体报失败（调用方据此区分「上游拒绝」与「上游确实

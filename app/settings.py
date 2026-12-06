@@ -142,6 +142,11 @@ CAPTCHA_IDLE_AFTER = _int("CAPTCHA_IDLE_AFTER", 600)
 # pw = 旧 puppeteer 路线（ZCODE_CAPTCHA_SOLVER=pw 回滚用）。
 NODE_PATH = os.getenv("ZCODE_NODE_PATH", "node")
 CAPTCHA_SOLVER_DIR = ROOT_DIR / "captcha_node"
+# remote（2026-12-05）：Chromium 求解卸载到算力足够的内网主机（现网 tebi，
+# captcha_node/solver_server.py）。hub 把账号绑定的出口代理 URL 原样发给求解机，
+# 求解机用同一出口解——token 出口 = 请求出口铁律不变。动机：google-vps-next
+# （e2-micro 958MiB / 0.25 vCPU）本机求解恒超 240s 被 SIGKILL（12-05 00:04–00:17
+# 两次领取 × 2 次求解全灭），活动套餐投放看得见也领不了。
 CAPTCHA_SOLVER_MODE = (os.getenv("ZCODE_CAPTCHA_SOLVER", "slidex").strip().lower() or "slidex")
 CAPTCHA_SOLVER_PY = CAPTCHA_SOLVER_DIR / "slidex_runner.py"
 # fork 保留：ZCODE_CAPTCHA_SOLVER_JS 可显式指定求解器脚本（相对路径按项目根
@@ -152,6 +157,18 @@ else:
     CAPTCHA_SOLVER_JS = CAPTCHA_SOLVER_DIR / (
         "solver.js" if CAPTCHA_SOLVER_MODE == "legacy" else "solver_pw.js"
     )
+# 远程求解服务地址与 Bearer 口令（mode=remote 必填；口令与求解机 SOLVER_TOKEN 同值）
+CAPTCHA_REMOTE_URL = (os.getenv("ZCODE_CAPTCHA_REMOTE_URL", "").strip())
+CAPTCHA_REMOTE_TOKEN = (os.getenv("ZCODE_CAPTCHA_REMOTE_TOKEN", "").strip())
+# 远程调用 HTTP 超时 = 求解超时 + 本余量（求解机自己先在超时点 SIGKILL runner 并回
+# 归因，hub 侧只需多留网络往返与收尾时间）
+CAPTCHA_REMOTE_GRACE = _int("ZCODE_CAPTCHA_REMOTE_GRACE", 20)
+# 求解机并发槽满 / 内存闸值拒绝（503 REMOTE_BUSY / MEM_GUARD）后的退避秒数：
+# 不计入超时型止损（不是环境级失败，是排队信号）
+CAPTCHA_REMOTE_BUSY_WAIT = _float("ZCODE_CAPTCHA_REMOTE_BUSY_WAIT", 5.0)
+if CAPTCHA_SOLVER_MODE == "remote" and not (CAPTCHA_REMOTE_URL and CAPTCHA_REMOTE_TOKEN):
+    print("[settings] 警告: ZCODE_CAPTCHA_SOLVER=remote 但未配置 "
+          "ZCODE_CAPTCHA_REMOTE_URL / ZCODE_CAPTCHA_REMOTE_TOKEN，求解将响亮失败", flush=True)
 # Chromium 可执行文件（solver_pw.js 用；env 可覆盖，缺省按常见路径探测）
 CHROMIUM_PATH = os.getenv("ZCODE_CHROMIUM_PATH", "/usr/local/bin/chromium")
 CAPTCHA_SOLVE_RETRIES = _int("ZCODE_CAPTCHA_RETRIES", 4)
@@ -172,7 +189,12 @@ CAPTCHA_SOLVE_TIMEOUT = _int("ZCODE_CAPTCHA_TIMEOUT", 240)
 # 同时运行的求解器进程上限（含预热与热路径现解）。每次求解是一个真 Chromium
 # （数百 MB + 单核），池空突发时若无上限会按并发请求数同时拉起 N 个浏览器，
 # 在 1–2GB 小机上直接把内存打满（2.7.33）。超出的求解排队，而不是并行。
-CAPTCHA_MAX_CONCURRENT_SOLVES = max(1, _int("ZCODE_CAPTCHA_MAX_SOLVES", 2))
+# mode=remote 时本闸只限「同时在飞的远程求解数」，应 ≤ 求解机 SOLVER_MAX_CONCURRENCY。
+# env 键 = ZCODE_CAPTCHA_MAX_SOLVES。兼容别名 ZCODE_CAPTCHA_MAX_CONCURRENT_SOLVES：
+# 2026-12-05 生产实证——运维按代码常量名往 env 写了该键，代码不读 → 「降到 1」的
+# 缓解项静默空操作（并发仍是 2）。两键都设时以规范键为准。
+CAPTCHA_MAX_CONCURRENT_SOLVES = max(1, _int(
+    "ZCODE_CAPTCHA_MAX_SOLVES", _int("ZCODE_CAPTCHA_MAX_CONCURRENT_SOLVES", 2)))
 # 预热哪个出口的 token 池：空 = 跟随 messages 上游的实际出口（推荐）。
 # 可强制 "proxy" / "direct"；非预热出口按需现解（claim 一小时一轮，够用）。
 CAPTCHA_POOL_EGRESS = (os.getenv("ZCODE_CAPTCHA_POOL_EGRESS", "").strip().lower() or "")
@@ -526,6 +548,21 @@ CLAIM_ROUND_INTERVAL = _int("ZCODE_CLAIM_ROUND_INTERVAL", 3600)
 # 领取窗口（北京时间小时，逗号分隔；空/"*" = 全天）。上游套餐按天投放，
 # 用户侧实证每天 19:00 放量——窗口外轮询只会空转 preview。
 CLAIM_ROUND_HOURS = os.getenv("ZCODE_CLAIM_ROUND_HOURS", "19")
+# 放量窗口加密复查（2026-12-05，缺省关）：领取轮每小时整点只跑一遍，整点未放量
+# （实证 11-27 19:00:06–19:03:03 全池「无投放」，19:10 起才见投放）或瞬态失败
+# 都要等下一小时；而 WEEKEND BUILD 这类活动是 19:00 开领、先到先得，等不起。
+# 开启后，加密小时整点后的 CLAIM_BURST_WINDOW 秒内按 CLAIM_BURST_INTERVAL 网格
+# 加跑复查轮（preview + touch 各 1 次/号；激活上报有每日去重门不放大）。
+# 每号复查节奏 = 一对请求 / INTERVAL，须不明显快于官方客户端 touch 轮询
+# （本机 4.1.2 实测 3–11 分钟一次；1 秒内连发第 5 次触发 429）。
+# INTERVAL 0 = 关闭（保持「领取轮 3600s」已拍板节奏，现网显式开 300）。
+CLAIM_BURST_INTERVAL = max(_int("ZCODE_CLAIM_BURST_INTERVAL", 0), 0)
+CLAIM_BURST_WINDOW = _int("ZCODE_CLAIM_BURST_WINDOW", 1800)
+# 加密复查生效的小时（北京时间，逗号分隔）。放量只在 19 点，而窗口小时常含
+# 跟补时段（现网 0,7,8,19-23）——逐窗口小时加密等于把 touch 轮询放大数倍。
+# 空 = 跟随窗口小时；全天模式（无窗口）下空 = 仅 19 点。
+CLAIM_BURST_HOURS = os.getenv("ZCODE_CLAIM_BURST_HOURS", "")
+CLAIM_BURST_DEFAULT_HOUR = 19  # 用户侧实证每天 19:00 放量
 
 # 领取轮账号错峰上限（秒）：轮内相邻账号间 0～该值的随机延迟，打散「同轮
 # 全池同拍打上游 billing」的请求簇（行为聚类是风控信号之一；zcode-proxy
@@ -585,6 +622,9 @@ if BILLING_EGRESS not in ("direct", "proxy"):
     BILLING_EGRESS = "direct"
 # 营销触达 / 活动投放查询端点（测试时指向 Mock 上游）
 ZCODE_MARKETING_TOUCH_URL = os.getenv("ZCODE_MARKETING_TOUCH_URL", constants.MARKETING_TOUCH_URL)
+ZCODE_MARKETING_TOUCH_ACTION_URL = os.getenv(
+    "ZCODE_MARKETING_TOUCH_ACTION_URL", constants.MARKETING_TOUCH_ACTION_URL,
+)
 # 激活事件上报（测试时指向 Mock 上游）
 ZCODE_EVENT_REPORT_URL = os.getenv("ZCODE_EVENT_REPORT_URL", constants.EVENT_REPORT_URL)
 # 营销横幅 feed（测试时指向 Mock 上游）
@@ -597,7 +637,7 @@ ZAI_EXCHANGE_ORIGIN = os.getenv("ZCODE_EXCHANGE_ORIGIN", constants.ZAI_API_ORIGI
 
 USER_AGENT = os.getenv("UPSTREAM_USER_AGENT", constants.USER_AGENT)
 UPSTREAM_READ_TIMEOUT = _int("ZCODE_UPSTREAM_READ_TIMEOUT", 600)
-APP_VERSION = "2.9.76"  # fork：并入上游 2.7.91–2.7.92（ZCode 4.1.2 正文锁跟版 / review 收尾：egress 探针 UA 动态化、领取链版本口径文档根修）
+APP_VERSION = "2.9.77"  # fork：并入上游 2.7.93–2.7.96 + db69033 打包修复（billing 验证版落库 / 4.1.2 遥测对齐 / 全仓审计 / 远程验证码求解 + 整点对齐与 19 点放量复查）
 
 
 # system 提示词真源新鲜度（2026-10-31 WAF 文本校验波次防复发，app/freshness.py）：

@@ -71,28 +71,64 @@ def _is_stable_version(ver: str) -> bool:
     return "-" not in str(ver or "") and "+" not in str(ver or "")
 
 
+_PROBE_STATE = {"transient": False}
+
+
+def _is_transient_probe_error(err: BaseException) -> bool:
+    """判定 billing 探针异常是否属于瞬态网络/出口故障而非上游拒绝。
+
+    2026-12-04 根修：_billing_request 把 httpx.ConnectError 包装成
+    ClaimError("上游网络错误: All connection attempts failed", egress_failure=True)，
+    原实现只检查 `"ConnectError" in str(err)` 会漏判并把出口断联误当「上游拒绝」
+    把 BILLING_APP_VERSION 回滚到 3.18.2。
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = err
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "egress_failure", False) or isinstance(cur, httpx.TransportError):
+            return True
+        low = str(cur).lower()
+        if any(marker in low for marker in (
+            "connecterror",
+            "timed out",
+            "timeout",
+            "readerror",
+            "all connection attempts failed",
+            "connection refused",
+            "proxyerror",
+        )):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 async def _billing_probe_ok() -> bool:
     """billing 跟版后的实弹验证（2026-11-21）：抬版本后打一次真实
     billing/preview 全链（激活上报 + preview + marketing/touch），不抛
     ClaimError 即通过——探针失败说明新版 billing 链劣化（1004/405/风控
     形态），调用方立即回滚基线并告警。
 
-    网络瞬态（ConnectError/超时）不算上游拒绝——只对「上游明确拒绝」
-    回滚，避免出口抖动误杀跟版。探针号取 active 且 allows_billing 的
+    网络瞬态（egress_failure/TransportError/连接超时）不算上游拒绝——
+    只对「上游明确拒绝」回滚，避免出口抖动误杀跟版；且瞬态通过不落库
+    验证版，待真实探针通过后再固化。探针号取 active 且 allows_billing 的
     第一个号；无号可探 = 视为通过（没有实弹面就不阻塞跟版）。
     """
     from .claim import preview_plans
     from .models import Status
     from .store import store
 
+    _PROBE_STATE["transient"] = False
     candidate = None
     for items in store._accounts.values():
-        for a in sorted(items, key=lambda x: x.created_at):
-            if a.status == Status.ACTIVE and a.allows_billing():
-                candidate = a
-                break
-        if candidate:
-            break
+        # 只取本组最早创建的合格号：min O(n) 替代全量 sorted O(n log n)
+        best = min(
+            (a for a in items if a.status == Status.ACTIVE and a.allows_billing()),
+            key=lambda x: x.created_at,
+            default=None,
+        )
+        if best and (candidate is None or best.created_at < candidate.created_at):
+            candidate = best
     if candidate is None:
         logs.info("version", "billing 跟版探针跳过：无 active 可用号（视为通过）")
         return True
@@ -101,8 +137,8 @@ async def _billing_probe_ok() -> bool:
         return True
     except Exception as err:  # noqa: BLE001
         msg = str(err)
-        transient = ("ConnectError" in msg or "timed out" in msg.lower()
-                     or "timeout" in msg.lower() or "ReadError" in msg)
+        transient = _is_transient_probe_error(err)
+        _PROBE_STATE["transient"] = transient
         logs.warn("version",
                   f"billing 跟版探针 v{constants.BILLING_APP_VERSION} 失败"
                   f"（{'瞬态网络' if transient else '上游拒绝'}）: {msg[:120]}")
@@ -145,7 +181,7 @@ def parse_manifest(text: str) -> VersionInfo | None:
     if not isinstance(data, dict):
         return None
     ver_raw = data.get("version")
-    ver = str(ver_raw or "").strip()
+    ver = str(ver_raw or "").strip().lstrip("vV").strip()
     if not ver:
         return None
     # YAML 1.1 陷阱：`version: 3.10` 会被 safe_load 解析成 float 3.1，str() 后
@@ -154,7 +190,11 @@ def parse_manifest(text: str) -> VersionInfo | None:
     if not isinstance(ver_raw, str):
         m = re.search(r"^version:\s*['\"]?([0-9A-Za-z.\-+]+)", text, re.MULTILINE)
         if m:
-            ver = m.group(1).strip()
+            ver = m.group(1).strip().lstrip("vV").strip()
+    # 规范化单点收口（2.7.93 P3）：官方 X-ZCode-App-Version 为纯数字形态，
+    # "v" 前缀若穿透到 billing 直赋链路会让 UA 变 "ZCode/v4.x"（指纹漂移，
+    # messages 链 set_active_version 同款防线）。此处保证 VersionInfo.version
+    # 恒为纯数字形态，恢复链路读 store 的旧值仍二次防御（见 init_from_store）。
 
     release_date = str(data.get("releaseDate") or "").strip()
     release_name = str(data.get("releaseName") or f"Release v{ver}").strip()
@@ -200,6 +240,7 @@ class VersionTracker:
         self._lock = asyncio.Lock()
         self._last_result: dict | None = None
         self._last_checked: float = 0.0
+        self._billing_unverified_prev: str | None = None
 
     def init_from_store(self) -> None:
         """启动阶段从 store 恢复之前探测到的最新版本。"""
@@ -229,17 +270,31 @@ class VersionTracker:
             else:
                 constants.set_active_version(stored_ver)
                 logs.info("version", f"恢复已同步的 ZCode 官方版本: v{stored_ver}")
-        # billing/claim 链版本恢复不受正文锁（2026-11-21 用户定案：claim 有效性
-        # 优先）——重启后立即跟随缓存里的官方最新版，不等下一轮 manifest 轮询。
-        # ZCODE_BILLING_APP_VERSION env 钉值时接管（kill-switch，不跟随）。
-        if not _billing_pinned() and stored_ver and is_newer_version(
-            stored_ver, constants.BILLING_APP_VERSION
-        ) and _is_stable_version(stored_ver):
-            constants.BILLING_APP_VERSION = stored_ver
-            logs.info(
-                "version",
-                f"恢复 billing/claim 链版本: v{stored_ver}（无正文锁，跟随官方最新）",
-            )
+        # billing/claim 链版本恢复只认「探针验证过」的版本（2.7.93 P2 根修）：
+        # zcode_billing_active_version 仅在跟版探针通过后落库，重启恢复的是最后
+        # 一个被上游实弹接受的版本；zcode_latest_version 只是官方发版事实记录，
+        # 探针拒绝的坏版本若从这里恢复 = 无探针复活 + 永不重探（has_new 恒
+        # False）。未验证的 latest 新于当前基线时只留痕，等轮询探针裁决。
+        # ZCODE_BILLING_APP_VERSION env 钉值时接管（kill-switch，不恢复）。
+        if not _billing_pinned():
+            active_ver = str(
+                store.get_setting("zcode_billing_active_version", "") or ""
+            ).strip().lstrip("vV").strip()
+            if (active_ver
+                    and is_newer_version(active_ver, constants.BILLING_APP_VERSION)
+                    and _is_stable_version(active_ver)):
+                constants.BILLING_APP_VERSION = active_ver
+                logs.info(
+                    "version",
+                    f"恢复 billing/claim 链验证版本: v{active_ver}（探针通过后落库）",
+                )
+            elif stored_ver and is_newer_version(stored_ver, constants.BILLING_APP_VERSION) \
+                    and _is_stable_version(stored_ver):
+                logs.info(
+                    "version",
+                    f"缓存官方最新版 v{stored_ver} 尚无探针验证记录，暂不顶 billing 版本"
+                    f"（当前 v{constants.BILLING_APP_VERSION}，待轮询探针裁决）",
+                )
 
     async def fetch_remote_manifest(self, channel: str = "1") -> VersionInfo | None:
         """向指定发布通道请求最新 manifest。
@@ -332,8 +387,9 @@ class VersionTracker:
                 if cached is not None:
                     return cached
             result = await self._check_once()
-            self._last_result = result
-            self._last_checked = time.time()
+            if result.get("ok"):
+                self._last_result = result
+                self._last_checked = time.time()
             return result
 
     async def _check_once(self) -> dict:
@@ -398,16 +454,43 @@ class VersionTracker:
             )
             # 实弹验证回路（2026-11-21）：跟版后立即探针，上游拒绝即回滚基线
             # ——kill-switch 的人工止血自动化，坏版本不会静默撑到领取全灭。
+            _PROBE_STATE["transient"] = False
             if not await _billing_probe_ok():
                 constants.BILLING_APP_VERSION = prev_billing
                 billing_updated = False
+                self._billing_unverified_prev = None
                 logs.warn(
                     "version",
                     f"<!> billing 跟版探针拒绝 v{info.version}，已回滚基线 v{prev_billing}"
                     "（人工介入：核对上游 billing 链变化，或 env "
                     "ZCODE_BILLING_APP_VERSION 钉其他版本）",
                 )
+            elif not _PROBE_STATE["transient"]:
+                # 探针实际通过（非网络瞬态跳过）才落库「验证版」（2.7.93 P2 根修）
+                store.set_setting("zcode_billing_active_version", info.version)
+                self._billing_unverified_prev = None
+            else:
+                # 瞬态放行未落库：记录回滚基线，下轮同版复核后再持久化或回滚
+                self._billing_unverified_prev = prev_billing
             updated = billing_updated
+        elif (billing_followable
+              and info.version == constants.BILLING_APP_VERSION
+              and self._billing_unverified_prev is not None):
+            _PROBE_STATE["transient"] = False
+            if not await _billing_probe_ok():
+                rollback_ver = self._billing_unverified_prev
+                constants.BILLING_APP_VERSION = rollback_ver
+                self._billing_unverified_prev = None
+                logs.warn(
+                    "version",
+                    f"<!> billing 跟版延迟探针拒绝 v{info.version}，已回滚基线 v{rollback_ver}"
+                    "（人工介入：核对上游 billing 链变化，或 env "
+                    "ZCODE_BILLING_APP_VERSION 钉其他版本）",
+                )
+            elif not _PROBE_STATE["transient"]:
+                store.set_setting("zcode_billing_active_version", info.version)
+                self._billing_unverified_prev = None
+                logs.ok("version", f"billing/claim 链版本 v{info.version} 延迟实弹探针通过，已固化")
         if has_new:
             if prompt_port_required:
                 logs.warn(
