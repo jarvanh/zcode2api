@@ -215,6 +215,27 @@ class TestBurstLoop:
                     manager._stop.set()
                 raise TimeoutError
 
+            def ensure_future(self, aw):
+                # fork 的 _wait_stop_or_wake 用 ensure_future + wait（上游新测试
+                # 原本只 mock 了 wait_for）；把协程包成可关闭句柄，配合下方 wait 虚拟推进
+                class _Future:
+                    def __init__(self, coro):
+                        self.coro = coro
+                        self.done = False
+                    def cancel(self):
+                        self.coro.close()
+                        self.done = True
+                return _Future(aw)
+
+            async def wait(self, futures, timeout=None, return_when=None):
+                # 虚拟时钟：不真等待，直接推进 timeout 到点；到时设停止位让循环收口
+                for f in futures:
+                    f.cancel()
+                clock.t += timeout or 0
+                if clock.t >= end:
+                    manager._stop.set()
+                return set(), set(futures)
+
         async def _fake_round():
             rounds.append(time_mod.strftime("%H:%M:%S", time_mod.gmtime(round(clock.t) + 8 * 3600)))
             clock.t += round_seconds

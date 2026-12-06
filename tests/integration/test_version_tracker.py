@@ -49,7 +49,10 @@ async def test_check_zcode_version_refuses_unported(gateway_client):
         assert data["prompt_port_required"] is True
         assert data["prompt_aligned_version"] == constants.PROMPT_ALIGNED_VERSION
         assert constants.CLIENT_APP_VERSION == orig
-        assert constants.BILLING_APP_VERSION == "4.1.0"
+        # billing 无正文锁，无 active 号时探针跳过视为通过 → 独立跟版到官方最新；
+        # messages 头仍被正文锁挡在基线（上面已断言）。历史上这里硬编码 4.1.0
+        # 与 fork 口径（基线 4.1.2 / 跟随到 4.2.0）都不符导致假红。
+        assert constants.BILLING_APP_VERSION == "4.2.0"
     finally:
         constants.set_active_version(orig)
         constants.BILLING_APP_VERSION = billing_orig
