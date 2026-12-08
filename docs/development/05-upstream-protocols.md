@@ -82,7 +82,7 @@ Body：标准 Anthropic Messages（`model/max_tokens/stream/system/messages`）�
 
 LLM 请求头实况（g6n 构造器，与控制面 TV 头集的差异）：**无 X-Device-Mid**（LLM 请求从不带）；UA 附 anthropic SDK 后缀；附语言/时区/Os-Category；另带 attribution 追踪头六件（`x-request-id` / `x-zcode-session-type: main` / `x-zcode-trace-id` / `x-query-id` / `x-zcode-query-source: main_turn` / `x-session-id`，逐请求全新 UUID；会话亲和 enforce 档下 `x-session-id` 同会话稳定，见 v2.9.1）。思考预算契约（v2.9.0）：GLM-5.3 家族 OpenAI 入站注入 `thinking` + `output_config`，`max_tokens += 预算` 再按模型上限截顶。
 
-**Body 形状（网关统一变换，`app/body_transform.py`）**：system 严格三块（cliPrefix / stableSections / dynamic，正文锁 `PROMPT_ALIGNED_VERSION`=4.1.2，见 `zcode_system.json`；2026-12-03 实证 4.1.2 分段文本与 4.0.0 逐字一致）；首条 user 轮前插 `<system-reminder>Today's date is …</system-reminder>`；末条消息最后一块打 `cache_control: ephemeral`；`metadata.user_id` = `{"device_id": mid, "account_uuid": "", "session_id": sid}`。**ToolSearch 别名**：客户端的 Claude Code 会带 ToolSearch 工具（defer_loading 延迟加载），上游见到**原名**会把其余工具全部藏起——网关改名 `ToolSearchTool`、剥 `defer_loading`、丢 `DeferredToolPlaceholder`，响应侧在流式透传中还原回原名（Magpie searchless/searchNamed 同款，api.z.ai 同症全通道生效）。
+**Body 形状（网关统一变换，`app/body_transform.py`）**：system 严格三块（cliPrefix / stableSections / dynamic，正文锁 `PROMPT_ALIGNED_VERSION`=4.2.0，见 `zcode_system.json`；2026-12-09 实证 4.2.0 分段文本与 4.0.0 / 4.1.2 逐字一致）；首条 user 轮前插 `<system-reminder>Today's date is …</system-reminder>`；末条消息最后一块打 `cache_control: ephemeral`；`metadata.user_id` = `{"device_id": mid, "account_uuid": "", "session_id": sid}`。**ToolSearch 别名**：客户端的 Claude Code 会带 ToolSearch 工具（defer_loading 延迟加载），上游见到**原名**会把其余工具全部藏起——网关改名 `ToolSearchTool`、剥 `defer_loading`、丢 `DeferredToolPlaceholder`，响应侧在流式透传中还原回原名（Magpie searchless/searchNamed 同款，api.z.ai 同症全通道生效）。
 **attribution 生命周期（会话/轮内稳定，非每请求全新）**：`x-session-id` 与 metadata blob 的 `session_id` 同值，会话内稳定（hub 用「会话首轮文本」派生）；`x-query-id` 由「会话 + 用户轮计数」确定性派生（`conversation_query_id`），一次提问带出的全部请求（含工具循环）同值——工具循环里 N 个请求 N 个 query-id 是可被上游统计的行为指纹。
 
 API Key 通道差异：`x-api-key: {apiKey}.{secret?}` 替代 Bearer，无验证码头。
@@ -129,7 +129,7 @@ POST billing/claim     → 头: Bearer JWT + 验证码头 + X-Device-Mid + X-ZCo
 ```
 
 版本口径（单一真相源 `app/constants.py`，2026-12-03 双链拆分后口径）：messages 链锁
-`PROMPT_ALIGNED_VERSION`（现 4.1.2，随 `zcode_system.json` 正文走，`set_active_version`
+`PROMPT_ALIGNED_VERSION`（现 4.2.0，随 `zcode_system.json` 正文走，`set_active_version`
 钳制——头新于正文即 405/3012）；**领取链走 `BILLING_APP_VERSION`**（历史钉值 3.18.2 起步，
 上游按版本分流活动投放，<3.18.2 marketing/touch 零投放——WEEKEND BUILD wk-1120 二分实锤），
 由 version_tracker 自动跟随官方最新 stable 并以实弹 preview 探针验收（上游拒绝自动回滚），

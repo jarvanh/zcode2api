@@ -52,10 +52,10 @@ def test_set_active_version():
 
 
 def test_billing_version_and_activation():
-    # fork 口径：billing 基线钉 4.0.0（与 messages 对拍同版；运行时由
+    # fork 口径：billing 基线钉 4.2.0（与 messages 对拍同版；运行时由
     # version_tracker 独立跟随官方 manifest，env ZCODE_BILLING_APP_VERSION 可钉死）
-    assert constants.BILLING_APP_VERSION == "4.1.2"
-    assert constants.DEFAULT_BILLING_APP_VERSION == "4.1.2"
+    assert constants.BILLING_APP_VERSION == "4.2.0"
+    assert constants.DEFAULT_BILLING_APP_VERSION == "4.2.0"
     assert constants.BILLING_TITLE == "Z Code@electron"
     assert constants.BILLING_RELEASE_CHANNEL == "production"
     assert constants.EVENT_REPORT_URL == "https://zcode.z.ai/api/v1/event/report"
@@ -68,8 +68,8 @@ def test_set_active_version_clamped_to_prompt_alignment():
     try:
         # 正文锁：活跃版本永不越过 prompt.mjs 文本所属版本，否则「版本头 +
         # system 正文」错版 → 上游 405/3012。钳制并返回实际生效版本。
-        # （探针版本须高于正文锁才能走到钳制分支：4.1.3 > 4.1.2 → 钳回 4.1.2）
-        assert constants.set_active_version("4.1.3") == constants.PROMPT_ALIGNED_VERSION
+        # （探针版本须高于正文锁才能走到钳制分支：4.2.1 > 4.2.0 → 钳回 4.2.0）
+        assert constants.set_active_version("4.2.1") == constants.PROMPT_ALIGNED_VERSION
         assert constants.CLIENT_APP_VERSION == constants.PROMPT_ALIGNED_VERSION
         assert constants.USER_AGENT == f"ZCode/{constants.PROMPT_ALIGNED_VERSION}"
         assert constants.set_active_version("9.9.9") == constants.PROMPT_ALIGNED_VERSION
@@ -78,10 +78,9 @@ def test_set_active_version_clamped_to_prompt_alignment():
 
 
 def test_prompt_aligned_version_is_single_source():
-    # 2026-12-03 抬至 4.1.2（官方 manifest + 本机 ZCode.app 4.1.2 双证；
-    # 4.1.2 分段文本与本机引擎 zcode.cjs 逐字比对 = 与 4.0.0 完全一致，
-    # zcode_system.json 未变）。前值 4.0.0（2026-11-28）。
-    assert constants.PROMPT_ALIGNED_VERSION == "4.1.2"
+    # 2026-12-09 抬至 4.2.0（本机 server runtime 4.2.0 zcode.cjs 对拍五段全同文，
+    # zcode_system.json 正文未变、仅 _meta 更新）。前值 4.1.2（2026-12-03）。
+    assert constants.PROMPT_ALIGNED_VERSION == "4.2.0"
     assert constants.DEFAULT_CLIENT_APP_VERSION == constants.PROMPT_ALIGNED_VERSION
 
 
@@ -93,9 +92,9 @@ def test_client_configs():
 
 
 def test_client_version_single_source():
-    # 官方客户端 4.1.2（zcode.cjs 同源；前值 4.0.0 / 3.17.2 / 3.17.1 / 3.16.3）
+    # 官方客户端 4.2.0（zcode.cjs 同源；前值 4.1.2 / 4.0.0 / 3.17.2 / 3.17.1 / 3.16.3）
     # 全部版本出口必须引用同一常量，禁止再出现字面量版本号
-    assert constants.CLIENT_APP_VERSION == "4.1.2"
+    assert constants.CLIENT_APP_VERSION == "4.2.0"
     # 版本头初始值必须等于提示词正文所属版本（否则一启动就错版）
     assert constants.CLIENT_APP_VERSION == constants.PROMPT_ALIGNED_VERSION
     assert constants.USER_AGENT == f"ZCode/{constants.CLIENT_APP_VERSION}"

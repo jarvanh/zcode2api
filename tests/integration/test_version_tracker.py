@@ -12,6 +12,8 @@ async def test_check_zcode_version_now(gateway_client, monkeypatch):
     client, mock = gateway_client
     mock.state.mock_manifest_version = "4.2.0"
     orig = constants.CLIENT_APP_VERSION
+    # 当前基线已是 4.2.0；模拟从旧基线自动对齐
+    monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
     # 模拟提示词已移植到 4.2.0（正文锁同步抬高）——只有此时才允许自动对齐
     monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.0")
     try:
@@ -36,7 +38,7 @@ async def test_check_zcode_version_refuses_unported(gateway_client):
     提示「需移植 prompt.mjs」。
     """
     client, mock = gateway_client
-    mock.state.mock_manifest_version = "4.2.0"
+    mock.state.mock_manifest_version = "4.3.0"
     orig = constants.CLIENT_APP_VERSION
     billing_orig = constants.BILLING_APP_VERSION
     try:
@@ -44,7 +46,7 @@ async def test_check_zcode_version_refuses_unported(gateway_client):
         assert res.status_code == 200
         data = res.json()
         assert data["ok"] is True
-        assert data["latest_version"] == "4.2.0"
+        assert data["latest_version"] == "4.3.0"
         assert data["messages_updated"] is False
         assert data["prompt_port_required"] is True
         assert data["prompt_aligned_version"] == constants.PROMPT_ALIGNED_VERSION
@@ -52,7 +54,7 @@ async def test_check_zcode_version_refuses_unported(gateway_client):
         # billing 无正文锁，无 active 号时探针跳过视为通过 → 独立跟版到官方最新；
         # messages 头仍被正文锁挡在基线（上面已断言）。历史上这里硬编码 4.1.0
         # 与 fork 口径（基线 4.1.2 / 跟随到 4.2.0）都不符导致假红。
-        assert constants.BILLING_APP_VERSION == "4.2.0"
+        assert constants.BILLING_APP_VERSION == "4.3.0"
     finally:
         constants.set_active_version(orig)
         constants.BILLING_APP_VERSION = billing_orig

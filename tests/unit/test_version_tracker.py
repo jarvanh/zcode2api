@@ -134,6 +134,8 @@ async def test_tracker_check_and_sync_auto_sync(fresh_app, monkeypatch):
     tracker = VersionTracker()
     orig = constants.CLIENT_APP_VERSION
     try:
+        # 当前基线已是 4.2.0；模拟「旧基线待对齐」场景，保证 has_update 为真
+        monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
         # 模拟「提示词已移植到 4.2.0」：正文锁同步抬高后自动对齐才被允许
         monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.0")
         mock_info = VersionInfo(
@@ -171,8 +173,9 @@ async def test_auto_sync_refuses_unported_newer_version(fresh_app, monkeypatch):
     orig = constants.CLIENT_APP_VERSION
     billing_orig = constants.BILLING_APP_VERSION
     try:
+        # 官方 4.3.0 新于当前正文锁 4.2.0，用于验证「拒绝自动顶版」
         mock_info = VersionInfo(
-            version="4.2.0", release_date="2026-11-28", release_name="v4.2.0"
+            version="4.3.0", release_date="2026-12-09", release_name="v4.3.0"
         )
         monkeypatch.setattr(tracker, "fetch_remote_manifest", AsyncMock(return_value=mock_info))
         fresh_app.set_setting("auto_sync_client_version", "true")
@@ -186,9 +189,9 @@ async def test_auto_sync_refuses_unported_newer_version(fresh_app, monkeypatch):
         assert res["prompt_aligned_version"] == constants.PROMPT_ALIGNED_VERSION
         assert constants.CLIENT_APP_VERSION == orig
         # billing 版本被顶上去（无正文锁，claim 有效性优先）
-        assert constants.BILLING_APP_VERSION == "4.2.0"
+        assert constants.BILLING_APP_VERSION == "4.3.0"
         # 新版本仍落库（后台展示更新日志用）
-        assert fresh_app.get_setting("zcode_latest_version") == "4.2.0"
+        assert fresh_app.get_setting("zcode_latest_version") == "4.3.0"
     finally:
         constants.set_active_version(orig)
         constants.BILLING_APP_VERSION = billing_orig
@@ -199,6 +202,9 @@ async def test_tracker_check_and_sync_manual_only(fresh_app, monkeypatch):
     tracker = VersionTracker()
     orig = constants.CLIENT_APP_VERSION
     try:
+        # 当前基线已是 4.2.0；模拟「旧基线」场景，保证 has_update 为真
+        monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
+        monkeypatch.setattr(constants, "BILLING_APP_VERSION", "4.1.2")
         mock_info = VersionInfo(
             version="4.2.0",
             release_date="2026-11-28",
@@ -217,7 +223,7 @@ async def test_tracker_check_and_sync_manual_only(fresh_app, monkeypatch):
         assert res["billing_updated"] is True
         assert res["latest_version"] == "4.2.0"
         # messages 伪装版本未被自动修改，billing 已跟随
-        assert constants.CLIENT_APP_VERSION == orig
+        assert constants.CLIENT_APP_VERSION == "4.1.2"  # messages 未被自动修改，仍是模拟基线
         assert constants.BILLING_APP_VERSION == "4.2.0"
         # 探针通过（无号视为通过）→ 验证版落库（2.7.93 P2 根修）
         assert fresh_app.get_setting("zcode_billing_active_version") == "4.2.0"
@@ -375,6 +381,8 @@ async def test_billing_follow_skipped_when_pinned_by_env(fresh_app, monkeypatch)
     tracker = VersionTracker()
     billing_orig = constants.BILLING_APP_VERSION
     try:
+        # 当前基线已是 4.2.0；模拟「旧基线待对齐」场景
+        monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
         monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.0")
         monkeypatch.setenv("ZCODE_BILLING_APP_VERSION", "3.18.2")
         mock_info = VersionInfo(version="4.2.0", release_name="v4.2.0")
@@ -598,6 +606,10 @@ async def test_delayed_probe_persists_or_rolls_back_after_transient(fresh_app, m
     _add_billing_account(fresh_app, "delayed-probe")
     billing_orig = constants.BILLING_APP_VERSION
     try:
+        # 本机官方运行时已是 4.2.0，不钉死会压过 mock 的 4.1.9 清单
+        monkeypatch.setattr(vt.hostinfo, "local_client_version", lambda: None)
+        # 旧基线（低于 mock 4.1.9），用于验证瞬态放行与回滚
+        monkeypatch.setattr(constants, "BILLING_APP_VERSION", "4.1.8")
         tracker = vt.VersionTracker()
         mock_info = VersionInfo(version="4.1.9", release_name="v4.1.9")
         monkeypatch.setattr(tracker, "fetch_remote_manifest", AsyncMock(return_value=mock_info))

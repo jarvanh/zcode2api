@@ -28,15 +28,15 @@ from pathlib import Path
 
 from . import constants, logs
 
-# ── ZCode 官方 client 提示词（现锁 ZCode 4.1.2 形态；源流见下方出处与 constants.PROMPT_ALIGNED_VERSION）──
+# ── ZCode 官方 client 提示词（现锁 ZCode 4.2.0 形态；源流见下方出处与 constants.PROMPT_ALIGNED_VERSION）──
 # 结构：{cliPrefix, stableSections[1], dynamicBehavior, sessionGuidance,
 #        contextManagement, finishingWork, memoryNotes, desktopContext, poweredBy,
 #        environment{...}, context{...}}。
 # 出处：ZCode 3.18.0 源码（zai-org/ZCode@b95ebaffea）
 # apps/zcode-cli/packages/core/src/context/sections/identity.ts。3.18.0 起
 # Desktop 段不再进 system 块2（移入环境公告/meta_user），块2 仅身份+Harness。
-# 2026-11-28 起直接从本机官方引擎 zcode.cjs 提取对齐（4.0.0 / 4.1.2 文本与
-# Magpie 归档逐字一致，2.7.82 / 2.7.91 两次抬版实证）。
+# 2026-11-28 起直接从本机官方引擎 zcode.cjs 提取对齐（4.0.0 / 4.1.2 / 4.2.0
+# 文本与 Magpie 归档逐字一致，2.7.82 / 2.7.91 / 2.9.78 三次抬版实证）。
 _PROMPT_JSON = Path(__file__).with_name("zcode_system.json")
 try:
     _ZCODE_PROMPT: dict = json.loads(_PROMPT_JSON.read_text("utf-8"))

@@ -17,8 +17,8 @@ from app.egress_pool import _probe_headers
 def test_probe_headers_follow_client_version():
     orig = constants.CLIENT_APP_VERSION
     try:
-        constants.set_active_version("4.1.2")
-        assert _probe_headers()["User-Agent"] == "ZCode/4.1.2"
+        constants.set_active_version("4.2.0")
+        assert _probe_headers()["User-Agent"] == "ZCode/4.2.0"
         assert _probe_headers()["Content-Type"] == "application/json"
         # 动态性：版本头变更后探针头必须同步（钉死字面量即在此翻红）
         constants.set_active_version("4.0.9")
