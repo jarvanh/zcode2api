@@ -637,7 +637,7 @@ ZAI_EXCHANGE_ORIGIN = os.getenv("ZCODE_EXCHANGE_ORIGIN", constants.ZAI_API_ORIGI
 
 USER_AGENT = os.getenv("UPSTREAM_USER_AGENT", constants.USER_AGENT)
 UPSTREAM_READ_TIMEOUT = _int("ZCODE_UPSTREAM_READ_TIMEOUT", 600)
-APP_VERSION = "2.9.79"  # fork：并入上游 PR #20 reqlog 整点边界修复（冻结测试时钟，消除窗口边界敏感性；含 2.9.78 提示词对齐 ZCode 4.2.0）
+APP_VERSION = "2.9.80"  # fork：提示词对齐 ZCode 4.2.1（上版 2.9.79 含上游 PR #20 修复 + 4.2.0 对齐）
 
 
 # system 提示词真源新鲜度（2026-10-31 WAF 文本校验波次防复发，app/freshness.py）：

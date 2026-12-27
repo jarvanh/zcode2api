@@ -35,9 +35,15 @@ def _isolated_sections(monkeypatch):
     yield holder
 
 
-def _meta(version=None, captured="2026-11-20"):
-    # 默认跟随网关身份版本：抬 PROMPT_ALIGNED_VERSION 时夹具自动同升，避免字面量漂移
-    return {"client_version": version or constants.CLIENT_APP_VERSION, "captured_at": captured}
+def _meta(version=None, captured=None):
+    # 默认跟随网关身份版本 + 当天日期：抬 PROMPT_ALIGNED_VERSION 时夹具自动同升，
+    # 避免字面量版本或写死 captured_at 随日历过期（2026-12-27 抬 4.2.1 时踩过：
+    # 写死 2026-11-20 超过 SECTIONS_STALE_DAYS=21 导致 4 个用例假红）。
+    import datetime
+    return {
+        "client_version": version or constants.CLIENT_APP_VERSION,
+        "captured_at": captured or datetime.date.today().isoformat(),
+    }
 
 
 def test_missing_meta_is_stale(_isolated_sections):
