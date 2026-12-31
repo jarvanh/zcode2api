@@ -53,7 +53,7 @@ OAUTH_CLI_POLL_PATH = "/api/v1/oauth/cli/poll"   # + /{flow_id}
 # ——uid 与真实账号用户名的对应关系只在授权瞬间可取，错过即不可补查）
 OAUTH_USERINFO_URL = "https://chat.z.ai/api/oauth/userinfo"
 
-# ── 客户端版本（单一真相源；4.2.1 对齐 ZCode 官方构建当前版）──
+# ── 客户端版本（单一真相源；4.2.4 对齐 ZCode 官方构建当前版）──
 # 客户端 claim 头实测缺版本/平台头 → 上游 3007；client/configs 带 platform 参数 → 3001。
 # 出处：ZCode 4.0.0 官方 Linux AppImage（2026-11-23 下载，预览清单 channel=3，
 # 2026-11-22T11:43:52Z 发布）解包 resources/glm/zcode.cjs，对拍五段全同文；
@@ -94,7 +94,10 @@ OAUTH_USERINFO_URL = "https://chat.z.ai/api/oauth/userinfo"
 # 4.2.1（2026-12-27）：本机 server runtime 4.2.1-linux-x64-90677883f1b0/runtime/
 # zcode.cjs 经 scripts/verify_prompt_text.py 对拍五段全同文（与 4.2.0 逐字一致），
 # 块结构未变 → zcode_system.json 仅更新 _meta，直接抬版。
-PROMPT_ALIGNED_VERSION = "4.2.1"
+# 4.2.4（2026-12-31）：本机 server runtime 4.2.4-linux-x64-3a1cd062dc31/runtime/
+# zcode.cjs 经 scripts/verify_prompt_text.py 对拍五段全同文（与 4.2.1 逐字一致），
+# 块结构未变 → zcode_system.json 仅更新 _meta，直接抬版。
+PROMPT_ALIGNED_VERSION = "4.2.4"
 DEFAULT_CLIENT_APP_VERSION = PROMPT_ALIGNED_VERSION
 CLIENT_APP_VERSION = DEFAULT_CLIENT_APP_VERSION
 CLIENT_PLATFORM = "darwin-arm64"  # asar TH() = process.platform-arch，服务端固定伪装
@@ -154,9 +157,9 @@ def marketing_locale(client_language: str | None) -> str:
 # billing 族（preview/claim/balance/current/usage/configs/event）用官方桌面端
 # 现行版（对齐 zcode-switch Windows 路径读到的本机真实版；hub 钉常量，见上）
 # DEFAULT_BILLING_APP_VERSION 是测试夹具与 init 恢复的基线锚点。
-# fork 口径：messages 已对拍到 4.2.1（PROMPT_ALIGNED_VERSION），billing 同步
-# 钉 4.2.1；运行时仍由 version_tracker 独立跟随官方 manifest（无正文锁）。
-DEFAULT_BILLING_APP_VERSION = "4.2.1"
+# fork 口径：messages 已对拍到 4.2.4（PROMPT_ALIGNED_VERSION），billing 同步
+# 钉 4.2.4；运行时仍由 version_tracker 独立跟随官方 manifest（无正文锁）。
+DEFAULT_BILLING_APP_VERSION = "4.2.4"
 BILLING_APP_VERSION = os.getenv("ZCODE_BILLING_APP_VERSION", "").strip().lstrip("vV").strip() or DEFAULT_BILLING_APP_VERSION
 BILLING_TITLE = "Z Code@electron"        # bundle：sourceTitle 缺省即 electron（CLI surface 才覆盖 cli）
 BILLING_RELEASE_CHANNEL = "production"   # bundle DF()：恒 production（ZCODE_ENV=test 才 test）；

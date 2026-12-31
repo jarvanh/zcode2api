@@ -10,22 +10,22 @@ from app import constants
 @pytest.mark.asyncio
 async def test_check_zcode_version_now(gateway_client, monkeypatch):
     client, mock = gateway_client
-    mock.state.mock_manifest_version = "4.2.1"
+    mock.state.mock_manifest_version = "4.2.4"
     orig = constants.CLIENT_APP_VERSION
-    # 当前基线已是 4.2.1；模拟从旧基线自动对齐
+    # 当前基线已是 4.2.4；模拟从旧基线自动对齐
     monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
-    # 模拟提示词已移植到 4.2.1（正文锁同步抬高）——只有此时才允许自动对齐
-    monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.1")
+    # 模拟提示词已移植到 4.2.4（正文锁同步抬高）——只有此时才允许自动对齐
+    monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.4")
     try:
         res = await client.post("/admin/api/version/zcode/check", headers={"Authorization": "Bearer zcode"})
         assert res.status_code == 200
         data = res.json()
         assert data["ok"] is True
-        assert data["latest_version"] == "4.2.1"
-        # 默认 auto_sync 为 true，自动对齐至 4.2.1
+        assert data["latest_version"] == "4.2.4"
+        # 默认 auto_sync 为 true，自动对齐至 4.2.4
         assert data["updated"] is True
         assert data["prompt_port_required"] is False
-        assert constants.CLIENT_APP_VERSION == "4.2.1"
+        assert constants.CLIENT_APP_VERSION == "4.2.4"
     finally:
         constants.set_active_version(orig)
 

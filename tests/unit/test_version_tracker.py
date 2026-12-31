@@ -134,15 +134,15 @@ async def test_tracker_check_and_sync_auto_sync(fresh_app, monkeypatch):
     tracker = VersionTracker()
     orig = constants.CLIENT_APP_VERSION
     try:
-        # 当前基线已是 4.2.1；模拟「旧基线待对齐」场景，保证 has_update 为真
+        # 当前基线已是 4.2.4；模拟「旧基线待对齐」场景，保证 has_update 为真
         monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
-        # 模拟「提示词已移植到 4.2.1」：正文锁同步抬高后自动对齐才被允许
-        monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.1")
+        # 模拟「提示词已移植到 4.2.4」：正文锁同步抬高后自动对齐才被允许
+        monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.4")
         mock_info = VersionInfo(
-            version="4.2.1",
+            version="4.2.4",
             release_date="2026-11-28",
-            release_name="Release v4.2.1",
-            release_notes="Notes 4.2.1",
+            release_name="Release v4.2.4",
+            release_notes="Notes 4.2.4",
             checked_at=123456.0,
         )
         monkeypatch.setattr(tracker, "fetch_remote_manifest", AsyncMock(return_value=mock_info))
@@ -154,9 +154,9 @@ async def test_tracker_check_and_sync_auto_sync(fresh_app, monkeypatch):
         assert res["updated"] is True
         assert res["messages_updated"] is True
         assert res["prompt_port_required"] is False
-        assert res["latest_version"] == "4.2.1"
-        assert constants.CLIENT_APP_VERSION == "4.2.1"
-        assert fresh_app.get_setting("zcode_latest_version") == "4.2.1"
+        assert res["latest_version"] == "4.2.4"
+        assert constants.CLIENT_APP_VERSION == "4.2.4"
+        assert fresh_app.get_setting("zcode_latest_version") == "4.2.4"
     finally:
         constants.set_active_version(orig)
 
@@ -173,7 +173,7 @@ async def test_auto_sync_refuses_unported_newer_version(fresh_app, monkeypatch):
     orig = constants.CLIENT_APP_VERSION
     billing_orig = constants.BILLING_APP_VERSION
     try:
-        # 官方 4.3.0 新于当前正文锁 4.2.1，用于验证「拒绝自动顶版」
+        # 官方 4.3.0 新于当前正文锁 4.2.4，用于验证「拒绝自动顶版」
         mock_info = VersionInfo(
             version="4.3.0", release_date="2026-12-09", release_name="v4.3.0"
         )
@@ -202,13 +202,13 @@ async def test_tracker_check_and_sync_manual_only(fresh_app, monkeypatch):
     tracker = VersionTracker()
     orig = constants.CLIENT_APP_VERSION
     try:
-        # 当前基线已是 4.2.1；模拟「旧基线」场景，保证 has_update 为真
+        # 当前基线已是 4.2.4；模拟「旧基线」场景，保证 has_update 为真
         monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
         monkeypatch.setattr(constants, "BILLING_APP_VERSION", "4.1.2")
         mock_info = VersionInfo(
-            version="4.2.1",
+            version="4.2.4",
             release_date="2026-11-28",
-            release_name="Release v4.2.1",
+            release_name="Release v4.2.4",
             release_notes="Notes",
             checked_at=123456.0,
         )
@@ -221,12 +221,12 @@ async def test_tracker_check_and_sync_manual_only(fresh_app, monkeypatch):
         # auto_sync=false 只挡 messages 链；billing 链无条件跟随（2026-11-21 定案）
         assert res["updated"] is True
         assert res["billing_updated"] is True
-        assert res["latest_version"] == "4.2.1"
+        assert res["latest_version"] == "4.2.4"
         # messages 伪装版本未被自动修改，billing 已跟随
         assert constants.CLIENT_APP_VERSION == "4.1.2"  # messages 未被自动修改，仍是模拟基线
-        assert constants.BILLING_APP_VERSION == "4.2.1"
+        assert constants.BILLING_APP_VERSION == "4.2.4"
         # 探针通过（无号视为通过）→ 验证版落库（2.7.93 P2 根修）
-        assert fresh_app.get_setting("zcode_billing_active_version") == "4.2.1"
+        assert fresh_app.get_setting("zcode_billing_active_version") == "4.2.4"
     finally:
         constants.set_active_version(orig)
 
@@ -263,23 +263,23 @@ def test_tracker_init_from_store_restores_probe_verified_billing(fresh_app):
     """重启恢复不变量（2.7.93 P2 根修回归）：探针拒绝回滚后，坏版本不得
     经缓存复活；最后验证通过的版本必须恢复。
 
-    场景：latest=4.3.0（官方最新，探针拒绝未落库），验证版=4.2.1 →
-    恢复 4.2.1 而非 4.3.0；反之无验证记录时保持基线。
+    场景：latest=4.3.0（官方最新，探针拒绝未落库），验证版=4.2.4 →
+    恢复 4.2.4 而非 4.3.0；反之无验证记录时保持基线。
     """
     tracker = VersionTracker()
     billing_orig = constants.BILLING_APP_VERSION
     try:
         fresh_app.set_setting("zcode_latest_version", "4.3.0")
-        fresh_app.set_setting("zcode_billing_active_version", "4.2.1")
+        fresh_app.set_setting("zcode_billing_active_version", "4.2.4")
         tracker.init_from_store()
-        assert constants.BILLING_APP_VERSION == "4.2.1"
+        assert constants.BILLING_APP_VERSION == "4.2.4"
 
-        # 坏版本场景：探针拒绝 → active 落库停在 4.2.1，latest 已写 4.3.0。
-        # 模拟「重启 + 人工把基线回拨」后的恢复：active(4.2.1) 不新于基线
+        # 坏版本场景：探针拒绝 → active 落库停在 4.2.4，latest 已写 4.3.0。
+        # 模拟「重启 + 人工把基线回拨」后的恢复：active(4.2.4) 不新于基线
         # 时不顶版本（恢复只做跟随，不做降级——降级走 env kill-switch）。
-        constants.BILLING_APP_VERSION = "4.2.1"
+        constants.BILLING_APP_VERSION = "4.2.4"
         tracker.init_from_store()
-        assert constants.BILLING_APP_VERSION == "4.2.1"
+        assert constants.BILLING_APP_VERSION == "4.2.4"
     finally:
         constants.BILLING_APP_VERSION = billing_orig
 
@@ -289,9 +289,9 @@ def test_tracker_init_from_store_billing_normalizes_v_prefix(fresh_app):
     tracker = VersionTracker()
     billing_orig = constants.BILLING_APP_VERSION
     try:
-        fresh_app.set_setting("zcode_billing_active_version", " v4.2.1 ")
+        fresh_app.set_setting("zcode_billing_active_version", " v4.2.4 ")
         tracker.init_from_store()
-        assert constants.BILLING_APP_VERSION == "4.2.1"
+        assert constants.BILLING_APP_VERSION == "4.2.4"
     finally:
         constants.BILLING_APP_VERSION = billing_orig
 
@@ -381,11 +381,11 @@ async def test_billing_follow_skipped_when_pinned_by_env(fresh_app, monkeypatch)
     tracker = VersionTracker()
     billing_orig = constants.BILLING_APP_VERSION
     try:
-        # 当前基线已是 4.2.1；模拟「旧基线待对齐」场景
+        # 当前基线已是 4.2.4；模拟「旧基线待对齐」场景
         monkeypatch.setattr(constants, "CLIENT_APP_VERSION", "4.1.2")
-        monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.1")
+        monkeypatch.setattr(constants, "PROMPT_ALIGNED_VERSION", "4.2.4")
         monkeypatch.setenv("ZCODE_BILLING_APP_VERSION", "3.18.2")
-        mock_info = VersionInfo(version="4.2.1", release_name="v4.2.1")
+        mock_info = VersionInfo(version="4.2.4", release_name="v4.2.4")
         monkeypatch.setattr(tracker, "fetch_remote_manifest", AsyncMock(return_value=mock_info))
         fresh_app.set_setting("auto_sync_client_version", "true")
 
@@ -606,7 +606,7 @@ async def test_delayed_probe_persists_or_rolls_back_after_transient(fresh_app, m
     _add_billing_account(fresh_app, "delayed-probe")
     billing_orig = constants.BILLING_APP_VERSION
     try:
-        # 本机官方运行时已是 4.2.1，不钉死会压过 mock 的 4.1.9 清单
+        # 本机官方运行时已是 4.2.4，不钉死会压过 mock 的 4.1.9 清单
         monkeypatch.setattr(vt.hostinfo, "local_client_version", lambda: None)
         # 旧基线（低于 mock 4.1.9），用于验证瞬态放行与回滚
         monkeypatch.setattr(constants, "BILLING_APP_VERSION", "4.1.8")
@@ -625,15 +625,15 @@ async def test_delayed_probe_persists_or_rolls_back_after_transient(fresh_app, m
         assert fresh_app.get_setting("zcode_billing_active_version") == "4.1.9"
 
         # 对照：瞬态后下轮复核遭遇上游明确拒绝 → 回滚至原基线（基线回拨到 4.2.0，
-        # 使 mock 4.2.1 成为「新版本」以触发跟版探针分支）
+        # 使 mock 4.2.4 成为「新版本」以触发跟版探针分支）
         constants.BILLING_APP_VERSION = billing_orig
         constants.BILLING_APP_VERSION = "4.2.0"
         tracker2 = vt.VersionTracker()
-        mock_info2 = VersionInfo(version="4.2.1", release_name="v4.2.1")
+        mock_info2 = VersionInfo(version="4.2.4", release_name="v4.2.4")
         monkeypatch.setattr(tracker2, "fetch_remote_manifest", AsyncMock(return_value=mock_info2))
         monkeypatch.setattr("app.claim.preview_plans", AsyncMock(side_effect=ClaimError("ConnectError")))
         await tracker2.check_and_sync(force=True)
-        assert constants.BILLING_APP_VERSION == "4.2.1"  # 瞬态放行，暂未回滚
+        assert constants.BILLING_APP_VERSION == "4.2.4"  # 瞬态放行，暂未回滚
 
         monkeypatch.setattr("app.claim.preview_plans", AsyncMock(side_effect=ClaimError("rejected", code=1004)))
         await tracker2.check_and_sync(force=True)
